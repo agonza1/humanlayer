@@ -12,6 +12,7 @@ import * as tauriDaemon from '@/integrations/tauri/daemon'
 import { isElectron, isTauri } from '@/lib/utils'
 
 export function shouldStartManagedDaemon(): boolean {
+	if (import.meta.env.VITE_PUBLIC_EXTERNAL_DAEMON === 'true') return false
 	if (isTauri()) return !import.meta.env.DEV || Boolean(import.meta.env.VITE_FORCE_DAEMON_IN_DEV)
 	if (!isElectron()) return false
 	if (!import.meta.env.DEV) return true
