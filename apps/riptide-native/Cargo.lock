@@ -4010,7 +4010,7 @@ dependencies = [
 
 [[package]]
 name = "riptide-native"
-version = "0.200.0"
+version = "0.203.0"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
