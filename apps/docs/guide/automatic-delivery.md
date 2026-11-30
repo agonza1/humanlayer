@@ -2,7 +2,11 @@
 
 A project owner can choose a delivery default for new accepted work, or the task owner can enable a continuation on an existing launched task. The existing daemon heartbeat drives it with the browser closed; there is no second scheduler or controller.
 
-Implementation → stock Describe PR → independent review → repair when needed → review → authorized merge → fresh GitHub verification → archive.
+Implementation → stock Describe PR → independent review → repair and re-review when needed.
+
+After review passes, **Automatic merge** follows the sequence **check merge authorization → merge the PR → confirm the merge on GitHub → archive**.
+
+In **PR with manual merge** mode, you merge the PR. HumanLayer confirms the merge on GitHub before archiving the task.
 
 Review is bounded to three passes across changed heads and restarts. A fresh managed session uses an existing automatic review when available, otherwise independent local QA. Related P0/P1/P2 findings return to the existing branches for repair. Unrelated P2/P3 findings stay in the evidence for follow-up. Unrelated urgent findings, failed or uncertain reviews and exhausted budgets stop for attention. One managed diagnostic recovery session reports the remaining blocker; it cannot reset the budget or override a human checkpoint.
 

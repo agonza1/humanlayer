@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
 import { describe, it } from '@effect/vitest'
+import { approvals } from '@humanlayer/db/tables/approvals'
 import { conversationEvents } from '@humanlayer/db/tables/conversation-events'
 import { onlineHosts } from '@humanlayer/db/tables/online-hosts'
 import { organizationSettings } from '@humanlayer/db/tables/organization-settings'
@@ -423,6 +424,263 @@ describe('Persisted automatic delivery', () => {
 			} finally {
 				await rm(remote, { recursive: true, force: true })
 			}
+		} finally {
+			await rm(directory, { recursive: true, force: true })
+		}
+	}, 30_000)
+
+	it('retries capacity in the approved publication session and delivers the reviewed commit', async () => {
+		const directory = await mkdtemp(join(tmpdir(), 'delivery-capacity-'))
+		try {
+			const checkout = join(directory, 'checkout')
+			const remote = join(directory, 'remote.git')
+			const workspace = { ...target, directory: checkout }
+			const git = async (...args: string[]) => (await exec('git', args, { cwd: checkout })).stdout.trim()
+			await exec('git', ['init', '--bare', remote], { cwd: directory })
+			await exec('git', ['init', '-b', target.base, checkout], { cwd: directory })
+			await git('config', 'user.name', 'Delivery Fixture')
+			await git('config', 'user.email', 'fixture@example.invalid')
+			await writeFile(join(checkout, 'answer.txt'), 'base\n')
+			await git('add', 'answer.txt')
+			await git('commit', '-m', 'Base')
+			await git('remote', 'add', 'origin', remote)
+			await git('push', 'origin', target.base)
+
+			const deployments = join(directory, 'deployments.log')
+			await writeFile(
+				join(remote, 'hooks', 'post-receive'),
+				[
+					'#!/bin/sh',
+					'set -eu',
+					'while read -r old new ref; do',
+					'  if [ "$ref" = refs/heads/main ]; then',
+					'    git show "$new:answer.txt" > ../deployed.txt',
+					'    printf "%s\\n" "$new" >> ../deployments.log',
+					'  fi',
+					'done',
+					'',
+				].join('\n'),
+				{ mode: 0o755 },
+			)
+			await git('switch', '-c', target.branch)
+
+			const f = await fixture('merge', uuidv7(), workspace)
+			const authorized = await f.state()
+			await db
+				.update(sessions)
+				.set({ coding_agent: 'codelayer', provider: 'codex', model: 'gpt-5.4' })
+				.where(eq(sessions.id, f.source.id))
+			await writeFile(join(checkout, 'answer.txt'), 'approved delivery\n')
+			await git('commit', '-am', 'Implement answer')
+			const sha = await git('rev-parse', 'HEAD')
+
+			const effectRuntime = createRuntimeWithTestPostgresLayer(db)
+			const context = createMockDaemonContext({
+				auth: createMockDaemonAuth({ organizationId, userId: 'owner', hostId: authorized.hostId }),
+				services: { db, dbReadReplica: db, effectRuntime },
+			})
+			const claim = () => call(claimDeliveryProcedure, {}, { context }).then(({ action }) => action)
+			expect(await claim()).toBeNull()
+			const publication = await f.state()
+			expect(publication).toMatchObject({ phase: 'pr', passes: 0, recoveryAttempts: 0 })
+			const workerId = publication.managedSessionId!
+			const history = () => db.select().from(sessions).where(eq(sessions.task_id, f.taskId))
+			const worker = (await history()).find(({ id }) => id === workerId)
+			expect(worker).toMatchObject({
+				task_id: f.taskId,
+				coding_agent: 'codelayer',
+				provider: 'codex',
+				working_directory: checkout,
+				title: expect.stringMatching(/^delivery pr:/),
+			})
+			await db.update(sessions).set({ status: 'running' }).where(eq(sessions.id, workerId))
+
+			const retry = resolve(
+				import.meta.dirname,
+				'../../../riptide-daemon/src/agents/codelayer/codex-capacity-retry.ts',
+			)
+			// Use the actual retry wrapper with a simulated Codex stream. The worker's
+			// successful continuation performs a real push to the local bare remote.
+			const { stdout } = await exec(
+				'bun',
+				[
+					'--no-env-file',
+					'-e',
+					`
+					import assert from 'node:assert/strict'
+					import { execFileSync } from 'node:child_process'
+					import { withCodexCapacityRetry } from ${JSON.stringify(retry)}
+					const [taskId, sessionId, branch] = process.argv.slice(1)
+					const request = {
+						prompt: [{ role: 'user', content: [{ type: 'text', text: 'Publish task ' + taskId }] }],
+						providerOptions: { codex: { promptCacheKey: sessionId } },
+					}
+					let attempts = 0
+					const model = withCodexCapacityRetry({
+						specificationVersion: 'v3',
+						provider: 'openai-codex',
+						modelId: 'gpt-5.4',
+						supportedUrls: {},
+						doStream: async (options) => {
+							assert.deepEqual(options, request)
+							const fail = ++attempts === 1
+							return {
+								stream: new ReadableStream({
+									start(controller) {
+										controller.enqueue({ type: 'stream-start', warnings: [] })
+										if (fail) {
+											controller.enqueue({
+												type: 'error',
+												error: new Error('model_overloaded: The model is at capacity'),
+											})
+										} else {
+											controller.enqueue({ type: 'text-start', id: 'text' })
+											controller.enqueue({ type: 'text-delta', id: 'text', delta: 'publish' })
+											controller.enqueue({ type: 'text-end', id: 'text' })
+										}
+										controller.close()
+									},
+								}),
+							}
+						},
+					})
+					const { stream } = await model.doStream(request)
+					let result = ''
+					for await (const part of stream) {
+						assert.notEqual(part.type, 'error')
+						if (part.type === 'text-delta') result += part.delta
+					}
+					assert.equal(result, 'publish')
+					execFileSync('git', ['push', 'origin', branch], { stdio: 'pipe' })
+					console.log(JSON.stringify({ attempts, taskId, sessionId }))
+					`,
+					f.taskId,
+					workerId,
+					target.branch,
+				],
+				{ cwd: checkout },
+			)
+			expect(JSON.parse(stdout)).toEqual({ attempts: 2, taskId: f.taskId, sessionId: workerId })
+			expect(await git('ls-remote', 'origin', 'refs/heads/feature')).toBe(`${sha}\trefs/heads/feature`)
+			await expect(readFile(deployments, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+			expect((await f.state()).managedSessionId).toBe(workerId)
+			await f.idle()
+
+			// Stub only GitHub. Keep checkout inspection, lease validation, merge and
+			// deployment observable with real local Git and the post-receive hook.
+			let merged = false
+			let mergeCalls = 0
+			let authorizationChecks = 0
+			type Commands = { run: (binary: 'git' | 'gh', args: string[], cwd: string) => Promise<string> }
+			const adapter = resolve(import.meta.dirname, '../../../riptide-daemon/src/lib/github/automatic-delivery.ts')
+			const {
+				executeDeliveryAction,
+			}: {
+				executeDeliveryAction: (
+					action: DeliveryAction,
+					commands: Commands,
+					authorizeMerge: () => Promise<boolean>,
+				) => Promise<DeliveryHead[]>
+			} = await import(adapter)
+			const commands: Commands = {
+				run: async (binary, args) => {
+					if (binary === 'git') {
+						if (args[0] === 'remote') return 'https://github.com/test/delivery.git'
+						return git(...args)
+					}
+					if (args[0] === 'api') {
+						expect(args).toEqual(['api', 'repos/test/delivery'])
+						return JSON.stringify({
+							allow_merge_commit: false,
+							allow_squash_merge: false,
+							allow_rebase_merge: true,
+						})
+					}
+					if (args[1] === 'merge') {
+						expect(args).toEqual([
+							'pr',
+							'merge',
+							String(head.number),
+							'--repo',
+							target.repository,
+							'--rebase',
+							'--match-head-commit',
+							sha,
+						])
+						expect(merged).toBe(false)
+						await git('push', 'origin', `${sha}:refs/heads/main`)
+						mergeCalls += 1
+						merged = true
+						return ''
+					}
+					expect(args.slice(0, 2)).toEqual(['pr', 'list'])
+					return JSON.stringify([
+						{
+							number: head.number,
+							headRefOid: sha,
+							headRefName: target.branch,
+							baseRefName: target.base,
+							state: merged ? 'MERGED' : 'OPEN',
+							isDraft: false,
+							mergeStateStatus: 'CLEAN',
+							reviewDecision: 'APPROVED',
+							labels: [],
+						},
+					])
+				},
+			}
+			const run = async (action: DeliveryAction) => {
+				const heads = await executeDeliveryAction(action, commands, async () => {
+					authorizationChecks += 1
+					const proof = await call(
+						validateDeliveryProcedure,
+						{ taskId: f.taskId, leaseId: action.leaseId },
+						{ context },
+					)
+					return proof.authorized
+				})
+				const result = await call(
+					completeDeliveryProcedure,
+					{ taskId: f.taskId, leaseId: action.leaseId, heads, error: null },
+					{ context },
+				)
+				expect(result).toEqual({ accepted: true })
+			}
+			const inspect = (await claim())!
+			expect(inspect).toMatchObject({ kind: 'inspect', taskId: f.taskId })
+			await run(inspect)
+			expect(await f.state()).toMatchObject({ phase: 'review', passes: 1, heads: [{ sha }] })
+			// Independently inspect the pushed content before reporting on that head.
+			expect(await git('show', 'origin/feature:answer.txt')).toBe('approved delivery')
+			expect(await f.review()).toBe(true)
+			await f.idle()
+			const finalInspect = (await claim())!
+			expect(finalInspect.kind).toBe('inspect')
+			await run(finalInspect)
+			const merge = (await claim())!
+			expect(merge).toMatchObject({ kind: 'merge', taskId: f.taskId, heads: [{ sha }] })
+			await run(merge)
+			const archive = (await claim())!
+			expect(archive.kind).toBe('archive')
+			await run(archive)
+
+			expect(await readFile(deployments, 'utf8')).toBe(`${sha}\n`)
+			expect(await readFile(join(directory, 'deployed.txt'), 'utf8')).toBe('approved delivery\n')
+			expect(await git('ls-remote', 'origin', 'refs/heads/main')).toBe(`${sha}\trefs/heads/main`)
+			expect(mergeCalls).toBe(1)
+			expect(authorizationChecks).toBe(1)
+			expect(await db.select().from(approvals).where(eq(approvals.task_id, f.taskId))).toEqual([])
+			expect(await f.state()).toMatchObject({
+				phase: 'archived',
+				authorizedBy: authorized.authorizedBy,
+				authorizedAt: authorized.authorizedAt,
+				sourceSessionId: f.source.id,
+				passes: 1,
+				recoveryAttempts: 0,
+				attention: null,
+			})
+			expect(await history()).toHaveLength(3)
+			expect(await claim()).toBeNull()
 		} finally {
 			await rm(directory, { recursive: true, force: true })
 		}
