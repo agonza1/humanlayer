@@ -57,6 +57,7 @@ import { loadContextShardsPromptBlock } from '../shared/context-shards'
 import { createHumanlayerTools } from '../shared/humanlayer-tools'
 import type { ForkMeta, SessionContext } from '../shared/run-session'
 import { createOwnedBashTool, VERIFICATION_INSTRUCTIONS } from './bash-tool'
+import { withCodexCapacityRetry } from './codex-capacity-retry'
 import { createDaemonCodexDiagnostics } from './codex-diagnostics'
 import {
 	type CodexSkillDiscoveryDiagnostic,
@@ -282,7 +283,16 @@ export async function executeCodelayer(
 	const modelId = session.model ?? RIPTIDE_DEFAULT_MODELS[provider]
 	const codexDiagnostics = provider === 'codex' ? createDaemonCodexDiagnostics(session.id, modelId) : undefined
 	const resolveModelContext = codexDiagnostics ? { codexDiagnostics } : undefined
-	const model = await resolveRiptideModel(provider, modelId, resolveModelContext)
+	const resolvedModel = await resolveRiptideModel(provider, modelId, resolveModelContext)
+	const model =
+		provider === 'codex' && typeof resolvedModel !== 'string' && resolvedModel.specificationVersion === 'v3'
+			? withCodexCapacityRetry(resolvedModel, (delayMs) => {
+					logger.info(
+						{ sessionId: session.id, modelId, delayMs },
+						'Retrying Codex after a model capacity error',
+					)
+				})
+			: resolvedModel
 	const hostModelCatalog = Option.getOrUndefined(await services.daemonRuntime.runPromise(hostModelCatalogSnapshot))
 	const researchSubagentModelId = getResearchSubagentModelId(provider, modelId, hostModelCatalog)
 	const researchSubagentModel = researchSubagentModelId
