@@ -294,7 +294,7 @@ export async function checkAutoAdvance(
 					typeof session.delivery_snapshot === 'string'
 						? JSON.parse(session.delivery_snapshot)
 						: session.delivery_snapshot
-				if (snapshot.mode !== 'off') return
+				if (snapshot.localOnly || snapshot.mode !== 'off') return
 			}
 
 			logger.debug(
@@ -415,7 +415,7 @@ export async function checkAutoAdvance(
 						typeof currentTask.delivery_snapshot === 'string'
 							? JSON.parse(currentTask.delivery_snapshot)
 							: currentTask.delivery_snapshot
-					if (snapshot.mode !== 'off') return null
+					if (snapshot.localOnly || snapshot.mode !== 'off') return null
 				}
 
 				const [currentSession] = await tx

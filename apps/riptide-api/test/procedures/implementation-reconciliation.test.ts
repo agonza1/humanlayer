@@ -280,7 +280,12 @@ describe('Implementation reconciliation', () => {
 			expect((await f.state()).decision).toBeNull()
 			await f.setStatus('ready_for_input')
 			await expect.poll(async () => (await f.state()).decision?.status).toBe('verifying')
-			const lease = (await f.claim())!
+			// Reconciliation may still hold the row lock, so keep the first successful claim.
+			const lease = await vi.waitFor(async () => {
+				const action = await f.claim()
+				if (!action) throw new Error('The task has no available delivery claim')
+				return action
+			})
 			expect(lease).toMatchObject({
 				taskId: f.taskId,
 				kind: 'inspect',

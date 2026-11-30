@@ -14,22 +14,21 @@ Review is bounded to three passes across changed heads and restarts. A fresh man
 
 In Settings → Projects, choose **Delivery default** on your project:
 
-- **Off** keeps the existing workflow and its stage auto-advance settings.
 - **PR with manual merge** opens the PR, reviews and repairs it, then waits for your merge before verified archival.
 - **Automatic merge** uses the same review/repair loop, merges when the task and repository policies allow, then verifies and archives.
 
-All existing projects start Off. A new task snapshots its owner's project default at launch. Changing the project later does not alter existing tasks, reviews or budgets. Shared-project defaults do not grant another user merge authority. Explicit task instructions and required human checkpoints still apply.
+New GitHub projects created in the app default to **PR with manual merge** for coding tasks. For an existing project without a publishing default, choose one in its settings. A new task snapshots its owner's project default at launch. Changing the project later does not alter existing tasks, reviews or budgets. Shared-project defaults do not grant another user merge authority. Explicit task instructions and required human checkpoints still apply.
 
-Both task launchers offer **Inherit project default**, **Off**, **PR with manual merge**, and **Automatic merge** for project tasks. The choice applies to that task only. Research and planning sessions stay outside delivery; enrollment waits for an implementation session and the selected host's complete, matching repository materializations. Repository branches, bases and absolute paths come from the task workspace; no manual path configuration is needed. Pending or failed setup remains visible in the existing workspace status and cannot advance delivery.
+Both task launchers offer **Inherit project default**, **Local only**, **PR with manual merge**, and **Automatic merge** for eligible project tasks. **Local only** keeps changes in the checkout, including when the project has branch publishing or the older automatic PR handoff enabled. Research and planning sessions stay outside delivery; enrollment waits for an implementation session and the selected host's complete, matching repository materializations. Repository branches, bases and absolute paths come from the task workspace; no manual path configuration is needed. Pending or failed setup remains visible in the existing workspace status and cannot advance delivery.
 
 The stock CLI uses the same settings:
 
 ```sh
 humanlayer --local api projects v2 update --project-id PROJECT_UUID --delivery-mode pr-only
-# Add --delivery-override off, pr-only, merge, or inherit to the normal tasks v2 create command.
+# Add --delivery-override local-only, pr-only, merge, or inherit to the normal tasks v2 create command.
 ```
 
-These settings do not install credentials, change worker permissions, or enroll existing tasks. Automatic delivery supports up to 10 GitHub repositories on task branches. Unsupported recipes are rejected at launch with an Off alternative; they cannot stall the delivery loop. Directory-only launches retain their existing behavior. Task-level initial configuration below remains available for existing tasks.
+These settings do not install credentials, change worker permissions, or enroll existing tasks. Automatic delivery supports up to 10 GitHub repositories on task branches. Unsupported recipes are rejected at launch with a Local only alternative; they cannot stall the delivery loop. Directory-only launches retain their existing behavior. Task-level initial configuration below remains available for existing tasks.
 
 ## Enable a task
 

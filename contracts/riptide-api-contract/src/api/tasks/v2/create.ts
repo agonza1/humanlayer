@@ -44,7 +44,7 @@ export const CreateTaskV2InputSchema = z
 		eventId: z.uuidv7().optional(),
 		projectId: z.uuidv7(),
 		deliveryOverride: TaskDeliveryOverrideSchema.optional().describe(
-			'inherit uses your own project default; off, pr-only, or merge explicitly override it for this task',
+			'Inherit uses your project default. Local-only keeps this task in its checkout. Pr-only and merge select a delivery mode.',
 		),
 		name: z.string().min(1),
 		slug: z

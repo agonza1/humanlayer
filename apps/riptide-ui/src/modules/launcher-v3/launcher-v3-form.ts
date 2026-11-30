@@ -10,6 +10,7 @@ import {
 } from '@humanlayer/schemas/effect/taskconfiguration'
 import type { WorkspaceSpec } from '@humanlayer/schemas/effect/workspace'
 import { SelectableModelProviderZodSchema } from '@humanlayer/schemas/model-provider'
+import { TaskDeliveryOverrideSchema } from '@humanlayer/schemas/zod/automatic-delivery'
 import type { WorkspaceRepositories } from '@humanlayer/schemas/zod/project-workspace'
 import { PERMISSION_MODES } from '@humanlayer/ui/constants/permission-modes'
 import type { Content, JSONContent } from '@tiptap/core'
@@ -106,7 +107,7 @@ export const launcherV3FormSchema = z.object({
 	directory: z.string().default(''),
 	/** A V2 project selected in place of a bare working directory. */
 	projectId: z.string().nullable().default(null),
-	deliveryOverride: z.enum(['inherit', 'off', 'pr-only', 'merge']).default('inherit'),
+	deliveryOverride: TaskDeliveryOverrideSchema.default('inherit'),
 	projectDefaultRepositoryIdentity: z.string().nullable().default(null),
 	permissionsMode: permissionModeSchema.default('auto'),
 	agent: agentSchema.default('claude'),
@@ -341,7 +342,7 @@ export function toLaunchCommand(values: LauncherV3FormValues, target?: LauncherV
 	const effectiveWorktreeTiming =
 		target?.kind === 'project' ? 'now' : target?.kind === 'in-place' ? 'never' : values.worktreeTiming
 	const command: LauncherV3Command = {
-		deliveryOverride: values.deliveryOverride,
+		deliveryOverride: values.workflowType === 'oneshot' ? 'local-only' : values.deliveryOverride,
 		promptText: getTextFromContent(values.prompt).trim(),
 		ticket: values.ticket
 			? {

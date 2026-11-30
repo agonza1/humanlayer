@@ -1,6 +1,7 @@
 import type { Task } from '@humanlayer/db/tables/tasks'
 import type { ProjectRepository } from '@humanlayer/schemas/effect/project-workspace'
 import type { ResolvedTaskWorkflow, WorktreeTiming } from '@humanlayer/schemas/effect/taskconfiguration'
+import type { TaskDeliveryOverride } from '@humanlayer/schemas/zod/automatic-delivery'
 import { ORPCError } from '@orpc/client'
 
 import { useSettingsStore } from '@/hooks/stores/settingsStore'
@@ -166,7 +167,7 @@ export type LoadedTarget =
 	  }
 
 type NewTask = {
-	deliveryOverride?: 'inherit' | 'off' | 'pr-only' | 'merge'
+	deliveryOverride?: TaskDeliveryOverride
 	ids: { taskId: string; sessionId: string; eventId: string }
 	target: LoadedTarget
 	hostId: string
@@ -195,7 +196,10 @@ export async function startTask(api: RiptideApiClient, input: NewTask): Promise<
 	const name = ticket?.name ?? draftTitle(input.draft)
 	const slug = ticket?.slug ?? slugify(name, ids.taskId.slice(-4))
 	const prompt = withTicket(withAttachments(input.draft, slug, attachments), slug, ticket)
-	const text = input.directImplementation ? withDescribePrNextStep(prompt) : prompt
+	const text =
+		input.directImplementation && !(target.kind === 'project' && input.deliveryOverride === 'local-only')
+			? withDescribePrNextStep(prompt)
+			: prompt
 	const directoryWorkspace = target.kind === 'directory' ? (target.worktree?.(slug) ?? null) : null
 	const worktreeTiming: WorktreeTiming = target.kind === 'project' || directoryWorkspace ? 'now' : 'never'
 	const flags = projectTaskAutoAdvanceFlags(input.workflow, worktreeTiming)

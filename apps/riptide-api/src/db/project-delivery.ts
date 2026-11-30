@@ -27,7 +27,7 @@ export async function enrollProjectDelivery(tx: DeliveryTransaction, task: typeo
 		return
 	const raw = task.delivery_snapshot
 	const snapshot = TaskDeliverySnapshotSchema.parse(typeof raw === 'string' ? JSON.parse(raw) : raw)
-	if (snapshot.mode === 'off' || snapshot.authorizedBy !== task.resource_owner_user_id) return
+	if (snapshot.localOnly || snapshot.mode === 'off' || snapshot.authorizedBy !== task.resource_owner_user_id) return
 	const history = await tx
 		.select()
 		.from(sessions)

@@ -311,7 +311,11 @@ function ProjectRow({
 								}
 							}}
 						>
-							<option value="off">Off</option>
+							{project.deliveryMode === 'off' && (
+								<option value="off" disabled hidden>
+									Choose a delivery default
+								</option>
+							)}
 							<option value="pr-only">PR with manual merge</option>
 							<option value="merge">Automatic merge</option>
 						</select>

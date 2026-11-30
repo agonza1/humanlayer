@@ -23,6 +23,7 @@ export const configureDeliveryProcedure = apiBaseOrgRequired.tasks.delivery.conf
 			if (task.resource_owner_user_id !== context.auth.userId) throw errors.FORBIDDEN()
 			const existing = decodeDelivery(task.automatic_delivery)
 			if (input.mode === 'disabled' && !existing && task.delivery_snapshot) {
+				if (task.delivery_snapshot.localOnly) return { delivery: null }
 				await tx
 					.update(tasks)
 					.set({

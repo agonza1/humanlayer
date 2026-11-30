@@ -92,6 +92,7 @@ export function LauncherV3Form({
 	const project = useLauncherV3Project(control)
 	const selectedHost = useLauncherSelectedHost(control)
 	const selectedHostId = useWatch({ control, name: 'hostId' })
+	const workflowType = useWatch({ control, name: 'workflowType' })
 	const shownBlocker = refreshHostLaunchBlocker(blockedReason, selectedHostId, selectedHost)
 	const updateWaitingForIdentity = (waiting: boolean) => {
 		setWaitingForIdentity(waiting)
@@ -287,27 +288,29 @@ export function LauncherV3Form({
 						)}
 						<LauncherWorkflowControlWired key="workflow" control={control} disabled={formDisabled} />
 						<LauncherAutoAdvanceControlWired key="auto-advance" control={control} disabled={formDisabled} />
-						<Controller
-							key="delivery"
-							control={control}
-							name="deliveryOverride"
-							render={({ field }) => (
-								<label className="text-xs">
-									Delivery{' '}
-									<select
-										{...field}
-										disabled={formDisabled || !getValues('projectId')}
-										aria-label="Choose task delivery"
-										className="bg-background text-foreground"
-									>
-										<option value="inherit">Inherit project default</option>
-										<option value="off">Off</option>
-										<option value="pr-only">PR with manual merge</option>
-										<option value="merge">Automatic merge</option>
-									</select>
-								</label>
-							)}
-						/>
+						{project.projectId && workflowType !== 'oneshot' && (
+							<Controller
+								key="delivery"
+								control={control}
+								name="deliveryOverride"
+								render={({ field }) => (
+									<label className="text-xs">
+										Delivery{' '}
+										<select
+											{...field}
+											disabled={formDisabled}
+											aria-label="Choose task delivery"
+											className="bg-background text-foreground"
+										>
+											<option value="inherit">Inherit project default</option>
+											<option value="local-only">Local only</option>
+											<option value="pr-only">PR with manual merge</option>
+											<option value="merge">Automatic merge</option>
+										</select>
+									</label>
+								)}
+							/>
+						)}
 						<LauncherV3Submit
 							key="submit"
 							disabled={disabled || uploadingFileNames.size > 0}

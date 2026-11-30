@@ -115,7 +115,10 @@ function buildFirstSessionContent(command: LauncherV3Command) {
 	const ticket = command.ticket
 	const ticketReference = ticket ? `See @.humanlayer/tasks/${command.slug}/${ticketArtifactFileName(ticket)}` : null
 	const fileReferences = command.attachments.map(({ fileName }) => `@.humanlayer/tasks/${command.slug}/${fileName}`)
-	const prompt = command.directImplementation ? withDescribePrNextStep(command.promptText) : command.promptText
+	const prompt =
+		command.directImplementation && !(command.project && command.deliveryOverride === 'local-only')
+			? withDescribePrNextStep(command.promptText)
+			: command.promptText
 	const promptWithFileRefs = [prompt, ...fileReferences].filter(Boolean).join('\n\n')
 	const promptWithFileAndTicketRefs = [promptWithFileRefs, ticketReference].filter(Boolean).join('\n\n')
 	const workflowSession =
