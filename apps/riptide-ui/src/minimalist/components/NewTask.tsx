@@ -1,3 +1,4 @@
+import type { TaskDeliveryOverride } from '@humanlayer/schemas/zod/automatic-delivery'
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
@@ -120,7 +121,7 @@ export function NewTask({
 	const [ticket, setTicket] = useState<Ticket | null>(null)
 	const [issueDialog, setIssueDialog] = useState<TicketProvider | null>(null)
 	const [launching, setLaunching] = useState(false)
-	const [deliveryOverride, setDeliveryOverride] = useState<'inherit' | 'off' | 'pr-only' | 'merge'>('inherit')
+	const [deliveryOverride, setDeliveryOverride] = useState<TaskDeliveryOverride>('inherit')
 	const launchLock = useRef(false)
 	const [ids] = useState(() => ({ taskId: uuidv7(), sessionId: uuidv7(), eventId: uuidv7() }))
 	const attachments = useAttachments(existingTaskId ?? ids.taskId, Boolean(existingTaskId))
@@ -269,7 +270,7 @@ export function NewTask({
 			}
 			if (!workspace) throw new Error('project not loaded')
 			await startTask(api, {
-				deliveryOverride,
+				deliveryOverride: taskSize === 'unknown' ? 'inherit' : deliveryOverride,
 				ids,
 				target: workspace,
 				hostId,
@@ -343,7 +344,7 @@ export function NewTask({
 			) : null}
 			{ticket && !existingTaskId ? <IssueChip ticket={ticket} onRemove={() => setTicket(null)} /> : null}
 			{existingTaskId ? null : <TaskSizePicker size={taskSize} onPick={setTaskSize} />}
-			{!existingTaskId && effectiveTarget?.kind === 'project' ? (
+			{!existingTaskId && effectiveTarget?.kind === 'project' && taskSize !== 'unknown' ? (
 				<DeliveryPicker value={deliveryOverride} onPick={setDeliveryOverride} />
 			) : null}
 		</div>
@@ -630,14 +631,14 @@ function DeliveryPicker({
 	value,
 	onPick,
 }: {
-	value: 'inherit' | 'off' | 'pr-only' | 'merge'
-	onPick: (value: 'inherit' | 'off' | 'pr-only' | 'merge') => void
+	value: TaskDeliveryOverride
+	onPick: (value: TaskDeliveryOverride) => void
 }) {
 	const anchor = useRef<HTMLButtonElement>(null)
 	const [open, setOpen] = useState(false)
 	const options = [
 		{ value: 'inherit', label: 'Inherit project default', detail: 'Use your project default for this task' },
-		{ value: 'off', label: 'Off', detail: 'Keep the existing task workflow' },
+		{ value: 'local-only', label: 'Local only', detail: 'Keep changes in the checkout' },
 		{
 			value: 'pr-only',
 			label: 'PR with manual merge',

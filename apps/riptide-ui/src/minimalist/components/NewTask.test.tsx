@@ -300,14 +300,17 @@ describe('picking how big a new task is', () => {
 })
 
 describe('task delivery override', () => {
-	it('uses the selected override in the minimalist project launcher', async () => {
+	it('uses Local only in the minimalist project launcher', async () => {
 		render(<NewTask />)
+		expect(screen.queryByRole('button', { name: 'Choose task delivery' })).toBeNull()
+		fireEvent.click(screen.getByRole('button', { name: "Task size: Don't know yet" }))
+		fireEvent.click(screen.getByRole('button', { name: /^Small/ }))
 		fireEvent.click(screen.getByRole('button', { name: 'Choose task delivery' }))
-		fireEvent.click(screen.getByRole('button', { name: /PR with manual merge/ }))
+		fireEvent.click(screen.getByRole('button', { name: /Local only/ }))
 		fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Deliver this with manual merge' } })
 		fireEvent.click(screen.getByRole('button', { name: 'Start task' }))
 		await waitFor(() => expect(startTask).toHaveBeenCalledOnce())
-		expect(startTask.mock.calls[0]?.[1]).toMatchObject({ deliveryOverride: 'pr-only' })
+		expect(startTask.mock.calls[0]?.[1]).toMatchObject({ deliveryOverride: 'local-only' })
 	})
 	it('hides delivery choices for directory-based work', () => {
 		render(<NewTask />)

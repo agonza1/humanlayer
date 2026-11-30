@@ -1,9 +1,14 @@
 import z from 'zod/v4'
 
 export const ProjectDeliveryModeSchema = z.enum(['off', 'pr-only', 'merge'])
-export const TaskDeliveryOverrideSchema = z.enum(['inherit', 'off', 'pr-only', 'merge'])
+export const TaskDeliveryOverrideSchema = z.enum(['inherit', 'off', 'local-only', 'pr-only', 'merge'])
+export type TaskDeliveryOverride = z.infer<typeof TaskDeliveryOverrideSchema>
+
+export const LOCAL_ONLY_INSTRUCTION =
+	'Keep work in the checkout. Do not push branches or commits, open a pull request, or publish changes.'
 export const TaskDeliverySnapshotSchema = z.object({
 	mode: ProjectDeliveryModeSchema,
+	localOnly: z.literal(true).optional(),
 	authorizedBy: z.string(),
 	authorizedAt: z.number(),
 })
@@ -13,23 +18,40 @@ export function snapshotProjectDelivery(input: {
 	projectOwner: string
 	taskOwner: string
 	projectMode: z.infer<typeof ProjectDeliveryModeSchema>
-	override?: z.infer<typeof TaskDeliveryOverrideSchema>
+	override?: TaskDeliveryOverride
 }): TaskDeliverySnapshot {
+	const authorization = { authorizedBy: input.taskOwner, authorizedAt: Date.now() }
+	if (input.override === 'local-only') return { mode: 'off', localOnly: true, ...authorization }
 	const mode =
 		input.override && input.override !== 'inherit'
 			? input.override
 			: input.projectOwner === input.taskOwner
 				? input.projectMode
 				: 'off'
-	return { mode, authorizedBy: input.taskOwner, authorizedAt: Date.now() }
+	return { mode, ...authorization }
 }
 
+const GitHubRepositoryNameSchema = z.string().regex(/^[\w.-]+\/[\w.-]+$/)
+const GITHUB_REPOSITORY_PREFIX = 'github.com/'
+
 export const DeliveryTargetSchema = z.object({
-	repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+	repository: GitHubRepositoryNameSchema,
 	branch: z.string().min(1).max(255),
 	base: z.string().min(1).max(255),
 	directory: z.string().min(1),
 })
+export function supportsProjectDelivery(repositoryIdentities: readonly string[]) {
+	return (
+		repositoryIdentities.length > 0 &&
+		repositoryIdentities.length <= 10 &&
+		repositoryIdentities.every(
+			(identity) =>
+				identity.startsWith(GITHUB_REPOSITORY_PREFIX) &&
+				GitHubRepositoryNameSchema.safeParse(identity.slice(GITHUB_REPOSITORY_PREFIX.length)).success,
+		)
+	)
+}
+
 export const DeliveryCommitSchema = DeliveryTargetSchema.extend({
 	sha: z.string().regex(/^[a-f0-9]{40}$/),
 })

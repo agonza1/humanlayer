@@ -1,6 +1,7 @@
 import { standardSchemaResolver } from '@hookform/resolvers/standard-schema'
 import type { DiscoveredGitRepository } from '@humanlayer/riptide-electron-rpc'
 import { normalizeRepositoryIdentity } from '@humanlayer/schemas/effect/project-workspace'
+import { supportsProjectDelivery } from '@humanlayer/schemas/zod/automatic-delivery'
 import { Button } from '@humanlayer/ui/components/button'
 import { Checkbox } from '@humanlayer/ui/components/checkbox'
 import { Field, FieldError, FieldLabel } from '@humanlayer/ui/components/field'
@@ -26,6 +27,7 @@ import {
 export type { ProjectGitHubRepository } from './ProjectRepositoryPicker'
 
 export interface ProjectCreatorSubmission {
+	readonly deliveryMode?: 'pr-only'
 	readonly name: string
 	readonly description: string | null
 	readonly private: boolean
@@ -118,6 +120,7 @@ export function ProjectCreator({
 	const { fields, append, remove } = useFieldArray({ control: form.control, name: 'repositories' })
 	const staged = useWatch({ control: form.control, name: 'repositories' })
 	const stagedIdentities = new Set(staged.map((entry) => normalizeRepositoryIdentity(entry.remoteUrl) ?? ''))
+	const canDeliver = supportsProjectDelivery([...stagedIdentities])
 	const busy = pending || form.formState.isSubmitting
 	const mounted = useRef(true)
 	const submitting = useRef(false)
@@ -166,10 +169,13 @@ export function ProjectCreator({
 			if (!mounted.current) return
 			if (hasLocalPaths && !hostId)
 				return toast.error('Saving local repository folders requires the local desktop host')
-			const project = {
+			const project: ProjectCreatorSubmission = {
 				name,
 				description: description?.trim() || null,
 				private: !visibleToOrganization,
+				deliveryMode: supportsProjectDelivery(repositories.map((repository) => repository.repositoryIdentity))
+					? 'pr-only'
+					: undefined,
 				repositories: repositories.map((entry) => {
 					const repository: ProjectCreatorSubmission['repositories'][number] = {
 						remoteUrl: entry.remoteUrl,
@@ -263,6 +269,9 @@ export function ProjectCreator({
 					<p className="text-xs text-muted-foreground">
 						Choose a repository to configure its branch, files to copy, and setup command.
 					</p>
+				)}
+				{canDeliver && (
+					<p className="text-xs text-muted-foreground">Coding tasks open pull requests for you to merge.</p>
 				)}
 				<FieldError errors={[form.formState.errors.repositories?.root ?? form.formState.errors.repositories]} />
 				{fields.map((entry, index) => (

@@ -357,6 +357,7 @@ function canInspectAutomaticDelivery(task: Task) {
 }
 
 export async function mayRecoverStockPublication(tx: DeliveryTransaction, task: Task, sessionId: string) {
+	if (task.delivery_snapshot?.localOnly) return false
 	const current = readTaskReconciliation(task)
 	if (current.decision?.status !== 'blocked' || current.decision.reason !== 'pr-missing') return false
 	const history = await readImplementationSessions(tx, task)
@@ -372,7 +373,7 @@ export async function reconcileImplementation(
 	task: Task,
 	options: { hostId?: string; now?: number } = {},
 ): Promise<DeliveryAction | null> {
-	if (task.archived || task.is_draft) return null
+	if (task.archived || task.is_draft || (task.delivery_snapshot?.localOnly && !task.automatic_delivery)) return null
 	const current = readTaskReconciliation(task)
 	const history = await readImplementationSessions(tx, task)
 	const source = implementationSource(history)

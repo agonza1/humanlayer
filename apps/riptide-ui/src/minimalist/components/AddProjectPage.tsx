@@ -1,4 +1,5 @@
 import { normalizeRepositoryIdentity, repositoryNameFromIdentity } from '@humanlayer/schemas/effect/project-workspace'
+import { supportsProjectDelivery } from '@humanlayer/schemas/zod/automatic-delivery'
 import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { useState } from 'react'
@@ -31,6 +32,7 @@ export function AddProjectPage() {
 	const [shared, setShared] = useState(false)
 
 	const identity = normalizeRepositoryIdentity(remote)
+	const canDeliver = identity ? supportsProjectDelivery([identity]) : false
 	const derivedName = identity ? repositoryNameFromIdentity(identity) : ''
 	const host =
 		hosts.find((entry) => entry.host.host_id === hostId) ?? hosts.find((entry) => entry.online) ?? hosts[0] ?? null
@@ -43,6 +45,7 @@ export function AddProjectPage() {
 			const { project } = await api.projects.v2.create({
 				name: name.trim() || derivedName,
 				private: !shared,
+				deliveryMode: canDeliver ? 'pr-only' : undefined,
 				repositories: [
 					{
 						remoteUrl: remote.trim(),
@@ -86,7 +89,12 @@ export function AddProjectPage() {
 			<SettingsGroup>
 				<Field
 					label="Repository"
-					hint={remoteError ?? 'The Git remote the agent pushes to'}
+					hint={
+						remoteError ??
+						(canDeliver
+							? 'Coding tasks open pull requests for you to merge'
+							: 'The Git remote for this project')
+					}
 					error={Boolean(remoteError)}
 				>
 					<input

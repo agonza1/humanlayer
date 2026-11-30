@@ -27,6 +27,7 @@ import {
 } from '../../src/effects/services/session-title-generation/session-title-generation.service'
 import { createTaskV2Procedure as liveCreateTaskV2 } from '../../src/orpc/api/tasks/v2/create.effect'
 import { claimDeliveryProcedure } from '../../src/orpc/daemon/delivery'
+import { checkAutoAdvance } from '../../src/orpc/daemon/sessions/check-auto-advance'
 import {
 	createMockApiContext,
 	createMockDaemonAuth,
@@ -200,10 +201,11 @@ describe('tasks v2 create', () => {
 
 	async function deliveryFixture(
 		mode: 'off' | 'pr-only' | 'merge' = 'merge',
-		override?: 'inherit' | 'off' | 'pr-only' | 'merge',
+		override?: 'inherit' | 'off' | 'local-only' | 'pr-only' | 'merge',
 		intent: 'research' | 'implementation' = 'implementation',
 	) {
-		const actor = await setupActor()
+		const configuredRepository = { ...repository, autoPushBranch: true }
+		const actor = await setupActor(true, configuredRepository)
 		await db.update(projects).set({ delivery_mode: mode }).where(eq(projects.id, actor.projectId))
 		const input = {
 			taskId: uuidv7(),
@@ -212,8 +214,10 @@ describe('tasks v2 create', () => {
 			projectId: actor.projectId,
 			name: 'Delivery task',
 			slug: 'delivery-task',
-			repositories: [repository],
+			repositories: [configuredRepository],
 			deliveryOverride: override,
+			autoAdvanceImplementationToPr: true,
+			taskContent: 'Implement the feature',
 			workflowType: 'freeform' as const,
 			firstSession: { ...firstSession, hostId: actor.hostId, intent },
 		}
@@ -258,6 +262,46 @@ describe('tasks v2 create', () => {
 		await f.materialize()
 		await f.enroll()
 		expect((await f.state()).automatic_delivery?.mode ?? 'off').toBe(expected)
+	})
+
+	test('keeps Local only out of managed delivery, legacy publication, and workspace branch pushes', async () => {
+		const f = await deliveryFixture('merge', 'local-only')
+		await f.materialize()
+		await db
+			.update(sessions)
+			.set({
+				status: 'ready_for_input',
+				next_step_suggestions: [
+					{
+						parsedAt: Date.now(),
+						extraction: {
+							type: 'next_step_found',
+							nextStepPrompt: 'Use rpi:describe-pr',
+							nextStepSummary: 'Publish the work',
+							nextStepType: 'describe-pr',
+							taskReference: f.input.taskId,
+							suggestedDirectory: '/tmp/actual-materialized-delivery',
+						},
+					},
+				],
+			})
+			.where(eq(sessions.id, f.input.sessionId))
+		await f.enroll()
+		const task = await f.state()
+		expect(task.delivery_snapshot).toMatchObject({ mode: 'off', localOnly: true })
+		expect(task.automatic_delivery).toBeNull()
+		expect(task.auto_advance_implementation_to_pr).toBe(false)
+		const [workspace] = await db.select().from(workspaces).where(eq(workspaces.id, f.input.workspaceId))
+		expect(workspace!.repositories[0]?.autoPushBranch).toBe(false)
+		const [artifact] = await db.select().from(artifacts).where(eq(artifacts.task_id, f.input.taskId))
+		expect(artifact?.content).toContain('Do not push branches or commits')
+
+		// An old launcher or per-task edit can still set the legacy flag.
+		await db.update(tasks).set({ auto_advance_implementation_to_pr: true }).where(eq(tasks.id, f.input.taskId))
+		await checkAutoAdvance(db, f.input.sessionId, f.actor.organizationId)
+		const history = await db.select().from(sessions).where(eq(sessions.task_id, f.input.taskId))
+		expect(history).toHaveLength(1)
+		expect(history[0]?.prompt).toContain('Do not push branches or commits')
 	})
 
 	test('uses exact materialized targets and preserves snapshots and evidence on retries', async () => {
@@ -332,6 +376,8 @@ describe('tasks v2 create', () => {
 
 	test('does not enroll planning-only work and selects its later implementation session', async () => {
 		const f = await deliveryFixture('merge', undefined, 'research')
+		const [workspace] = await db.select().from(workspaces).where(eq(workspaces.id, f.input.workspaceId))
+		expect(workspace!.repositories[0]?.autoPushBranch).toBe(false)
 		await f.materialize()
 		await db.update(sessions).set({ status: 'ready_for_input' }).where(eq(sessions.id, f.input.sessionId))
 		await f.enroll()
@@ -454,7 +500,7 @@ describe('tasks v2 create', () => {
 				),
 			).rejects.toMatchObject({
 				code: 'UNSUPPORTED_RECIPE',
-				data: { message: expect.stringContaining('Choose Off') },
+				data: { message: expect.stringContaining('Choose Local only') },
 			})
 			expect(await db.select().from(tasks).where(eq(tasks.id, taskId))).toHaveLength(0)
 		},

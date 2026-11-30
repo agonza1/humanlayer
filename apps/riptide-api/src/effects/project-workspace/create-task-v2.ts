@@ -15,7 +15,11 @@ import {
 } from '@humanlayer/riptide-api-contract/lib/task-workspace-path'
 import type { ProjectRepositories, WorkspaceRepositories } from '@humanlayer/schemas/effect/project-workspace'
 import { hasRepositoryUrlCredentials } from '@humanlayer/schemas/effect/project-workspace'
-import { DeliveryTargetSchema, snapshotProjectDelivery } from '@humanlayer/schemas/zod/automatic-delivery'
+import {
+	DeliveryTargetSchema,
+	LOCAL_ONLY_INSTRUCTION,
+	snapshotProjectDelivery,
+} from '@humanlayer/schemas/zod/automatic-delivery'
 import * as Sentry from '@sentry/node'
 import { and, eq } from 'drizzle-orm'
 import { Effect } from 'effect'
@@ -53,6 +57,8 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 	const sessionId = input.sessionId ?? (yield* generateProjectWorkspaceId())
 	const eventId = input.eventId ?? (yield* generateProjectWorkspaceId())
 	const requestedTitle = input.firstSession.title?.trim() ? input.firstSession.title : null
+	const localOnly = input.deliveryOverride === 'local-only'
+	const firstPrompt = localOnly ? `${LOCAL_ONLY_INSTRUCTION}\n\n${input.firstSession.text}` : input.firstSession.text
 	// Match directory-based launches, keeping the model call outside the transaction.
 	const taskIntentClassifier = yield* TaskIntentClassifier
 	const intent =
@@ -118,18 +124,21 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 			const workspaceId = input.workspaceId
 			const taskId = input.taskId
 			const hostId = input.firstSession.hostId
+			const delivery = snapshotProjectDelivery({
+				projectOwner: project.resource_owner_user_id,
+				taskOwner: input.actor.userId,
+				projectMode: project.delivery_mode,
+				override: input.deliveryOverride,
+			})
+			const canPublishBranch = !localOnly && intent !== 'research' && intent !== 'design' && intent !== 'unknown'
 			const repositories = input.repositories.map((repository) => ({
 				...repository,
 				default: repository.repositoryIdentity === defaultRepo.repositoryIdentity,
+				autoPushBranch: canPublishBranch && repository.autoPushBranch,
 			}))
 			const defaultWorkingDirectory = taskWorkspaceSessionDirectory(taskWorkspaceRoot(input.slug), repositories)
 			const taskValues = {
-				delivery_snapshot: snapshotProjectDelivery({
-					projectOwner: project.resource_owner_user_id,
-					taskOwner: input.actor.userId,
-					projectMode: project.delivery_mode,
-					override: input.deliveryOverride,
-				}),
+				delivery_snapshot: delivery,
 				organization_id: input.actor.organizationId,
 				project_id: input.projectId,
 				workspace_id: workspaceId,
@@ -160,7 +169,7 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 				auto_advance_research_to_design: input.autoAdvanceResearchToDesign,
 				auto_advance_plan_to_worktree: input.autoAdvancePlanToWorktree,
 				auto_advance_worktree_to_implementation: input.autoAdvanceWorktreeToImplementation,
-				auto_advance_implementation_to_pr: input.autoAdvanceImplementationToPr,
+				auto_advance_implementation_to_pr: !localOnly && input.autoAdvanceImplementationToPr,
 				created_with_experiment_flags: input.createdWithExperimentFlags ?? null,
 			}
 
@@ -182,7 +191,7 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 			}
 
 			if (
-				taskValues.delivery_snapshot.mode !== 'off' &&
+				delivery.mode !== 'off' &&
 				(repositories.length > 10 ||
 					repositories.some(
 						(repository) =>
@@ -197,7 +206,7 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 			)
 				return yield* new UnsupportedRecipeProfile({
 					message:
-						'Automatic delivery needs 1–10 GitHub repositories on task branches. Choose Off to use this recipe.',
+						'PR delivery requires up to 10 GitHub repositories on task branches. Choose Local only for this task.',
 				})
 
 			const [workspace] = yield* transaction.query(
@@ -313,13 +322,16 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 					}),
 			)
 
-			const trimmedTaskContent = input.taskContent.trim()
+			const requestedTaskContent = localOnly
+				? `${LOCAL_ONLY_INSTRUCTION}\n\n${input.taskContent}`
+				: input.taskContent
+			const trimmedTaskContent = requestedTaskContent.trim()
 			const taskContent = input.importedTicket
 				? [trimmedTaskContent, `See [${input.importedTicket.label}](./${input.importedTicket.fileName}).`]
 						.filter(Boolean)
 						.join('\n\n')
 				: trimmedTaskContent
-					? input.taskContent
+					? requestedTaskContent
 					: ''
 			if (taskContent) {
 				yield* transaction.query(
@@ -401,7 +413,7 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 						organization_id: input.actor.organizationId,
 						status: 'ready_for_launch',
 						title: requestedTitle,
-						prompt: input.firstSession.text,
+						prompt: firstPrompt,
 						labels: taskIntentLabels(
 							intent ?? (input.workflowType === 'oneshot' ? 'implementation' : undefined),
 						),
@@ -434,7 +446,7 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 					task_id: taskId,
 					event_type: 'message',
 					role: 'user',
-					content: input.firstSession.text,
+					content: firstPrompt,
 					user_id: input.actor.userId,
 				}),
 			)
@@ -461,7 +473,7 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 			sessionId: result.sessionId,
 			organizationId: input.actor.organizationId,
 			userId: input.actor.userId,
-			prompt: input.firstSession.text,
+			prompt: firstPrompt,
 			ticketId: input.ticketId ?? null,
 			taskName: input.name,
 		})
