@@ -9,6 +9,31 @@ Test Riptide API flows through `apps/cli` without the UI.
 
 ## Login (Interactive)
 
+### Existing Mac local-evaluation setup
+
+Use the existing project-backed `humanlayer` wrapper. It runs the source CLI with `--dev`, disables `.env` loading, and uses the evaluation session directory. For a worktree patch, keep the wrapper's Bun and exported configuration, but invoke the worktree's `apps/cli/src/index.ts` instead. Use the same configuration and session directory for login and every follow-up command. Do not copy or read the session file.
+
+Check `DEV_API_ORIGIN` before starting device login. On the existing Mac setup it is `http://127.0.0.1:51971`, distinct from the UI, cloud, sync, and default dev API ports:
+
+```bash
+curl --noproxy '*' --fail --silent --show-error --max-time 5 --output /dev/null http://127.0.0.1:51971/health
+```
+
+An unregistered task worktree does not mean the separately managed evaluation API is down. If the probe fails, restore the API using the existing evaluation stack's lifecycle and retry. Do not create a competing stack, restart shared Caddy, or use a daemon to supply CLI auth. Browser approval alone does not prove the API is reachable or that the CLI saved the session.
+
+Run `humanlayer login` in a private terminal. Use the existing account and select **HumanLayer Local Evaluation** in the CLI. Wait for `Login successful.` and then run these commands as separate processes. Do not share the device challenge or record the command outputs containing account or board data.
+
+```bash
+set -o pipefail
+workos_org=$(humanlayer api auth user info | jq -er '.workosOrganizationId') &&
+  humanlayer api auth user organizations list | jq -e --arg org "$workos_org" 'any(.organizations[]; .organizationName == "HumanLayer Local Evaluation" and .organizationId == $org)' &&
+  humanlayer board | jq -e 'type == "object"'
+```
+
+Compare the membership ID with `workosOrganizationId`; user info's `organizationId` and the list's `activeOrganizationId` are internal IDs.
+
+### Other local CLI setups
+
 The local CLI defaults to WorkOS device auth, so no callback URL is required. Loopback PKCE is opt-in with `HUMANLAYER_CLI_AUTH_METHOD=loopback`; if using it, add the exact redirect URI `http://localhost:39173/callback` in WorkOS, or set `HUMANLAYER_CLI_AUTH_PORT=<port>` and add the matching exact URI.
 
 Ask the user to run:
