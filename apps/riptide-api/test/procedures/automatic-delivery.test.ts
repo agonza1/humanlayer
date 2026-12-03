@@ -1195,6 +1195,41 @@ describe('Persisted automatic delivery', () => {
 		}
 	})
 
+	it('alerts on the exact manual-merge head after 24 hours and stops after merge', async () => {
+		const f = await alertFixture()
+		await f.configure({ slackAutomationId: f.slackAutomationId, origin: f.origin })
+		await f.reachReview()
+		await f.review({ automaticMergeAllowed: false })
+		await f.idle()
+		const refresh = async (heads = [head]) => {
+			const { action } = await f.heartbeat()
+			expect(action?.kind).toBe('inspect')
+			await f.completeAction(action!.leaseId, heads)
+		}
+		await refresh()
+		const ready = await f.state()
+		expect(ready.manualMergeNotice).toMatchObject({ reviewSessionId: ready.reviews.at(-1)?.sessionId })
+		expect(f.sends).toHaveLength(0)
+		const readyAt = Date.now() - 24 * 60 * 60_000 - 1
+		await db
+			.update(tasks)
+			.set({
+				automatic_delivery: {
+					...ready,
+					manualMergeNotice: { ...ready.manualMergeNotice!, readyAt },
+				},
+			})
+			.where(eq(tasks.id, f.taskId))
+		await refresh()
+		await refresh()
+		expect(f.sends).toHaveLength(1)
+		expect((await f.state()).manualMergeNotice?.blockerAlert?.slack).toMatchObject(confirmed)
+		expect((await f.notices()).at(-1)?.content).toContain('ready for manual merge')
+		await refresh([mergedHead])
+		expect((await f.state()).phase).toBe('archive')
+		expect(f.sends).toHaveLength(1)
+	})
+
 	it('reminds once per 24 hours after recovery ends and stops after the owner acknowledges the exact blocker', async () => {
 		const f = await alertFixture()
 		await f.configure({ slackAutomationId: f.slackAutomationId, origin: f.origin })

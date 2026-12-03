@@ -932,8 +932,14 @@ export async function completeTaskDelivery(
 	if (review && sameDeliveryHeads(review.heads, heads) && deliveryReviewVerdict(review) === 'clean') {
 		if (heads.every((head) => head.merged)) delivery.phase = 'archive'
 		else if (delivery.mode === 'merge') delivery.phase = 'merge'
-		else delivery.phase = 'inspect'
+		else {
+			delivery.phase = 'inspect'
+			if (delivery.mode === 'pr-only' && delivery.manualMergeNotice?.reviewSessionId !== review.sessionId) {
+				delivery.manualMergeNotice = { reviewSessionId: review.sessionId, readyAt: Date.now() }
+			}
+		}
 	} else {
+		delivery.manualMergeNotice = undefined
 		if (delivery.mode === 'archive-only' && heads.some((head) => !head.merged)) {
 			await deliveryAttention(
 				tx,

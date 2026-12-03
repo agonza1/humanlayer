@@ -7,9 +7,12 @@ import { slackNotificationAutomations } from '@humanlayer/db/tables/slack-notifi
 import { slackNotificationThreads } from '@humanlayer/db/tables/slack-notification-threads'
 import type { tasks } from '@humanlayer/db/tables/tasks'
 import {
+	BOARD_REMINDER_INTERVAL_MS,
 	decodeDelivery,
+	deliveryReviewVerdict,
 	mergedAttentionObservation,
 	MERGED_PR_ATTENTION,
+	sameDeliveryHeads,
 	type AutomaticDelivery,
 	type DeliveryAlertReceipt,
 	type DeliveryAlertRoutesInputSchema,
@@ -43,7 +46,6 @@ type AlertRoutes = NonNullable<AutomaticDelivery['alertRoutes']>
 type BlockerAlert = NonNullable<AutomaticDelivery['blockerAlert']>
 type AlertDelivery = Pick<BlockerAlert, 'id' | 'slack' | 'origin' | 'slackRoute' | 'standingSlackAttempt'>
 
-const BLOCKER_REMINDER_INTERVAL_MS = 24 * 60 * 60_000
 const SLOTS = ['slack', 'origin'] as const
 type Slot = (typeof SLOTS)[number]
 
@@ -301,6 +303,35 @@ function activeBlocker(tx: DeliveryTransaction, task: Task) {
 			deliverySessionIds: delivery.deliverySessionIds,
 			heldDescribePR: delivery.phase === 'pr' ? delivery.managedSessionId : undefined,
 			reconciliation: false,
+			mergeReadyAt: undefined,
+			save: () => saveDelivery(tx, task, delivery),
+		}
+	}
+	const ready = delivery?.manualMergeNotice
+	const review = delivery?.reviews.at(-1)
+	if (
+		delivery?.mode === 'pr-only' &&
+		delivery.phase === 'inspect' &&
+		ready &&
+		review &&
+		review.sessionId === ready.reviewSessionId &&
+		deliveryReviewVerdict(review) === 'clean' &&
+		sameDeliveryHeads(review.heads, delivery.heads) &&
+		delivery.heads.some((head) => !head.merged) &&
+		!activeTaskAttention(task)
+	) {
+		return {
+			state: ready,
+			delivery,
+			routes: delivery.alertRoutes,
+			reason: 'The reviewed pull request is ready for manual merge.',
+			slackReason: 'The reviewed pull request is ready for manual merge.',
+			relayReason: undefined,
+			relayBlocker: undefined,
+			deliverySessionIds: delivery.deliverySessionIds,
+			heldDescribePR: undefined,
+			reconciliation: false,
+			mergeReadyAt: ready.readyAt,
 			save: () => saveDelivery(tx, task, delivery),
 		}
 	}
@@ -318,6 +349,7 @@ function activeBlocker(tx: DeliveryTransaction, task: Task) {
 		deliverySessionIds: delivery?.deliverySessionIds ?? [],
 		heldDescribePR: undefined,
 		reconciliation: true,
+		mergeReadyAt: undefined,
 		save: () => saveTaskReconciliation(tx, task, reconciliation),
 	}
 }
@@ -332,9 +364,8 @@ async function isExhaustedAndIdle(tx: DeliveryTransaction, task: Task, blocker: 
 	const { delivery } = blocker
 	if (
 		!delivery ||
-		delivery.phase !== 'attention' ||
+		(blocker.mergeReadyAt === undefined && (delivery.phase !== 'attention' || delivery.recoveryAttempts !== 1)) ||
 		delivery.authorizedBy !== task.resource_owner_user_id ||
-		delivery.recoveryAttempts !== 1 ||
 		delivery.managedSessionId ||
 		(delivery.lease && delivery.lease.expiresAt > now)
 	)
@@ -391,7 +422,12 @@ function deliveryMessage(task: Task, blocker: ActiveBlocker, isReminder: boolean
 		relayReason: blocker.relayReason,
 		relayBlocker: blocker.relayBlocker,
 		standingPublication: blocker.heldDescribePR !== undefined,
-		taskLabel: isReminder ? '24h reminder · ' + task.name : task.name,
+		taskLabel:
+			blocker.mergeReadyAt !== undefined
+				? 'Ready to merge · ' + task.name
+				: isReminder
+					? '24h reminder · ' + task.name
+					: task.name,
 	}
 }
 
@@ -501,15 +537,20 @@ export async function reserveDeliveryBlockerAlerts(
 ) {
 	const blocker = activeBlocker(tx, task)
 	if (!blocker) return []
+	const now = Date.now()
+	if (
+		blocker.mergeReadyAt !== undefined &&
+		(now - blocker.mergeReadyAt < BOARD_REMINDER_INTERVAL_MS || !(await isExhaustedAndIdle(tx, task, blocker, now)))
+	)
+		return []
 	const alert = (blocker.state.blockerAlert ??= { ...pendingAlert(), openedAt: Date.now() })
 	const slack = await effectiveSlack(tx, task, blocker.routes)
 	const initial = await reserveAlertDelivery(tx, task, deliveryMessage(task, blocker, false), alert, slack)
 	const dispatches = initial.dispatches
 	let changed = initial.changed
 
-	const now = Date.now()
 	const anchor = alert.reminder?.reservedAt ?? alert.exhaustedAt
-	const due = anchor !== undefined && now - anchor >= BLOCKER_REMINDER_INTERVAL_MS
+	const due = anchor !== undefined && now - anchor >= BOARD_REMINDER_INTERVAL_MS
 	const reminder = alert.reminder
 	const unsettled =
 		reminder &&
@@ -564,25 +605,43 @@ export async function reserveTaskAttentionAlert(tx: DeliveryTransaction, task: T
 	const routes = authoredAttentionRoutes(task)
 	const slack = await effectiveSlack(tx, task, routes)
 	const notice = attention.notice ?? { ...pendingAlert(), reservedAt: now }
-	const { changed, dispatches } = await reserveAlertDelivery(
-		tx,
-		task,
-		{
-			routes,
-			deliverySessionIds: decodeDelivery(task.automatic_delivery)?.deliverySessionIds ?? [],
-			nativeReason: [
-				external ? 'External follow-up is due.' : 'Task owner input is needed.',
-				attention.reason,
-				attention.nextAction,
-			].join(' '),
-			// Explicit Slack routes receive a generic notice. The standing owner DM can include details after preflight.
-			slackReason: external ? 'An external follow-up is due.' : 'The task needs owner input.',
-			taskLabel: (external ? 'Follow-up due · ' : 'Owner input needed · ') + task.name,
-			taskAttention: { id: attention.id, hostId },
-		},
-		notice,
-		slack,
-	)
+	const message: AlertMessage = {
+		routes,
+		deliverySessionIds: decodeDelivery(task.automatic_delivery)?.deliverySessionIds ?? [],
+		nativeReason: [
+			external ? 'External follow-up is due.' : 'Task owner input is needed.',
+			attention.reason,
+			attention.nextAction,
+		].join(' '),
+		// Explicit Slack routes receive a generic notice. The standing owner DM can include details after preflight.
+		slackReason: external ? 'An external follow-up is due.' : 'The task needs owner input.',
+		taskLabel: (external ? 'Follow-up due · ' : 'Owner input needed · ') + task.name,
+		taskAttention: { id: attention.id, hostId },
+	}
+	const initial = await reserveAlertDelivery(tx, task, message, notice, slack)
+	const dispatches = initial.dispatches
+	let changed = initial.changed
+	const anchor = notice.reminder?.reservedAt ?? notice.reservedAt
+	if (
+		!external &&
+		(notice.slack.status === 'delivered' || notice.origin.status === 'delivered') &&
+		now - anchor >= BOARD_REMINDER_INTERVAL_MS
+	) {
+		notice.reminder = { ...pendingAlert(), reservedAt: now }
+		const reminder = await reserveAlertDelivery(
+			tx,
+			task,
+			{
+				...message,
+				nativeReason: 'Still needs owner input after 24 hours. ' + message.nativeReason,
+				slackReason: 'The task still needs owner input after 24 hours.',
+			},
+			notice.reminder,
+			slack,
+		)
+		dispatches.push(...reminder.dispatches)
+		changed = true
+	}
 	if (changed) {
 		attention.notice = notice
 		await saveTaskAttention(tx, task, attention)
@@ -641,14 +700,15 @@ export async function validateSlackBlockerDispatch(
 		if (
 			!attention ||
 			attention.id !== authored.id ||
-			attention.notice?.id !== dispatch.alertId ||
+			!attention.notice ||
 			attention.acknowledgedAt !== undefined ||
 			(attention.kind === 'external_wait' &&
 				(attention.followUpAt === undefined || attention.followUpAt > Date.now())) ||
 			!(await isTaskAttentionIdleOnHost(tx, task, authored.hostId))
 		)
 			return { slots: [] }
-		alert = attention.notice
+		alert = dispatchAlert(attention.notice, dispatch.alertId)
+		if (!alert) return { slots: [] }
 		routes = authoredAttentionRoutes(task)
 		const { kind, reason, responsible, nextAction, followUpAt } = attention
 		currentAttention = { kind, reason, responsible, nextAction, followUpAt }
@@ -663,7 +723,7 @@ export async function validateSlackBlockerDispatch(
 		alert = dispatchAlert(primary, dispatch.alertId)
 		if (!alert) return { slots: [] }
 		if (
-			alert !== primary &&
+			(alert !== primary || blocker.mergeReadyAt !== undefined) &&
 			(primary.acknowledgedAt !== undefined || !(await isExhaustedAndIdle(tx, task, blocker, Date.now())))
 		)
 			return { slots: [] }
@@ -677,7 +737,14 @@ export async function validateSlackBlockerDispatch(
 				return { slots: [] }
 		}
 		if (blocker.delivery) {
-			guidance = reminderReason(blocker)
+			if (blocker.mergeReadyAt === undefined) guidance = reminderReason(blocker)
+			else
+				currentAttention = {
+					kind: 'owner_input',
+					reason: blocker.reason,
+					responsible: 'Pull request owner',
+					nextAction: 'Open the reviewed pull request and merge when ready.',
+				}
 			const heads = blocker.delivery.attentionObservation?.heads ?? blocker.delivery.heads
 			const head = heads.length === 1 ? heads[0] : undefined
 			if (head) githubUrl = `https://github.com/${head.repository}/pull/${head.number}`
@@ -725,10 +792,10 @@ export async function finishSlackBlockerDispatch(
 			!attention ||
 			attention.authorizedBy !== dispatch.ownerId ||
 			attention.id !== dispatch.taskAttention.id ||
-			attention.notice?.id !== dispatch.alertId
+			!attention.notice
 		)
 			return
-		alert = attention.notice
+		alert = dispatchAlert(attention.notice, dispatch.alertId)
 		save = () => saveTaskAttention(tx, task, attention)
 	} else {
 		const blocker = activeBlocker(tx, task)
