@@ -28,6 +28,7 @@ export const TaskAttentionNoticeSchema = DeliveryBlockerAlertSchema.pick({
 	origin: true,
 	slackRoute: true,
 	standingSlackAttempt: true,
+	reminder: true,
 }).extend({ reservedAt: Timestamp })
 
 export const TaskAttentionSchema = TaskAttentionDetails.extend({

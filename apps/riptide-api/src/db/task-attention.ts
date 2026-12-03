@@ -2,6 +2,7 @@ import { projects } from '@humanlayer/db/tables/projects'
 import { queuedMessages } from '@humanlayer/db/tables/queued-messages'
 import { sessions } from '@humanlayer/db/tables/sessions'
 import { tasks } from '@humanlayer/db/tables/tasks'
+import { BOARD_REMINDER_INTERVAL_MS } from '@humanlayer/schemas/zod/automatic-delivery'
 import type { SessionStatus } from '@humanlayer/schemas/zod/session/session-status'
 import { decodeTaskAttention, type TaskAttention } from '@humanlayer/schemas/zod/task-attention'
 import { and, desc, eq, exists, inArray, isNull, ne, notExists, or, sql } from 'drizzle-orm'
@@ -138,6 +139,11 @@ export async function lockDueTaskAttention(
 					sql`${state} ->> 'notice' is null`,
 					sql`${state} #>> '{notice,slack,status}' = 'pending'`,
 					sql`${state} #>> '{notice,origin,status}' = 'pending'`,
+					and(
+						sql`${state} ->> 'kind' = 'owner_input'`,
+						sql`(${state} #>> '{notice,slack,status}' = 'delivered' or ${state} #>> '{notice,origin,status}' = 'delivered')`,
+						sql`coalesce((${state} #>> '{notice,reminder,reservedAt}')::bigint, (${state} #>> '{notice,reservedAt}')::bigint) <= ${now - BOARD_REMINDER_INTERVAL_MS}`,
+					),
 					standing && standingProjects
 						? and(
 								eq(tasks.slack_notifications_muted, false),
