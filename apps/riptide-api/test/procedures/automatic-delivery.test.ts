@@ -1613,6 +1613,10 @@ describe('Persisted automatic delivery', () => {
 			await f.reachReview()
 			const state = await f.state()
 			const [reviewer] = await db.select().from(sessions).where(eq(sessions.id, state.managedSessionId!))
+			expect(reviewer?.prompt).toContain('Verify each PR’s actual base repository and branch.')
+			expect(reviewer?.prompt).toContain(
+				'For a PR into a fork, verify whether the fork or project has adopted those instructions',
+			)
 			expect(reviewer?.prompt).toContain('Human instruction: manual merge is required for this task.')
 			await f.review({ automaticMergeAllowed: false })
 			expect((await f.state()).phase).toBe('attention')

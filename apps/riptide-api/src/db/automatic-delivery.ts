@@ -236,6 +236,8 @@ async function launchDeliverySession(
 				' This PR already merged. Review the exact merged head against the current task acceptance criteria and record any missing approval or material finding. Do not amend, repair, or push the merged branch.'
 		}
 		prompt +=
+			' Verify each PR’s actual base repository and branch. Check required reviews, branch protection and rulesets for that target, and any applicable task, project or company policy. Upstream contribution approval instructions apply to the upstream targets they cover. For a PR into a fork, verify whether the fork or project has adopted those instructions before treating them as required. Record the target and evidence for each human checkpoint, or report uncertainty when policy cannot be verified.'
+		prompt +=
 			' Pending/running CI and a bounded CLI watch timeout are not failed CI or technical uncertainty by themselves. Continue bounded status waits within the existing task deadline; do not finalize uncertain solely because one watch call timed out. Never waive failed, missing or unverifiable required checks; report real blockers or checks still incomplete at the deadline honestly. Immediately before the final verdict, refresh each actual PR head, conversations/comments and review state; retain new related findings and invalidate affected evidence if inputs or findings changed.'
 		const instructions = await tx
 			.select({ content: conversationEvents.content })
