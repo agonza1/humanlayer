@@ -348,6 +348,58 @@ async function observeTarget(
 	return { ...target, number: pr.number, sha: pr.headRefOid, merged: pr.state === 'MERGED', draft: pr.isDraft }
 }
 
+const GithubChecksSchema = z.object({
+	headRefOid: z.string(),
+	number: z.number(),
+	statusCheckRollup: z.array(
+		z.object({
+			name: z.string().optional(),
+			workflowName: z.string().optional(),
+			status: z.string().optional(),
+			conclusion: z.string().optional(),
+			state: z.string().optional(),
+		}),
+	),
+})
+
+async function githubChecksPassed(
+	commands: DeliveryCommands,
+	head: DeliveryHead,
+	required: NonNullable<DeliveryAction['githubCheckRetry']>,
+) {
+	const checks = GithubChecksSchema.parse(
+		JSON.parse(
+			await commands.run(
+				'gh',
+				[
+					'pr',
+					'view',
+					String(head.number),
+					'--repo',
+					head.repository,
+					'--json',
+					'headRefOid,number,statusCheckRollup',
+				],
+				tmpdir(),
+			),
+		),
+	)
+	if (checks.headRefOid !== head.sha || checks.number !== head.number) return false
+	return (
+		required.every(({ workflow, job }) => {
+			const matching = checks.statusCheckRollup.filter(
+				(check) => check.workflowName === workflow && check.name === job,
+			)
+			return matching.length === 1 && matching[0]?.status === 'COMPLETED' && matching[0].conclusion === 'SUCCESS'
+		}) &&
+		checks.statusCheckRollup.every(
+			(check) =>
+				check.state === 'SUCCESS' ||
+				(check.status === 'COMPLETED' && ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(check.conclusion ?? '')),
+		)
+	)
+}
+
 /** One leased action, without retrying mutations. Lost merge outcomes expire to attention. */
 export async function executeDeliveryAction(
 	action: DeliveryAction,
@@ -362,12 +414,22 @@ export async function executeDeliveryAction(
 			action.kind === 'observe'
 				? await observeTarget(commands, target, action.heads)
 				: await inspectTarget(commands, target, action.kind === 'merge', action.taskId)
+		if (
+			action.githubCheckRetry &&
+			action.kind === 'observe' &&
+			head.draft === false &&
+			sameDeliveryHeads([head], action.heads) &&
+			(await githubChecksPassed(commands, head, action.githubCheckRetry))
+		)
+			head.githubChecksPassed = true
 		heads.push(head)
 	}
 	if (action.kind === 'merge') {
 		if (!sameDeliveryHeads(action.heads, heads)) return heads
 		for (const head of heads) {
 			if (head.merged) continue
+			if (action.githubCheckRetry && !(await githubChecksPassed(commands, head, action.githubCheckRetry)))
+				throw new Error('GitHub checks changed after exact-head delivery recovery')
 			const methods = z
 				.object({
 					allow_merge_commit: z.boolean(),
@@ -412,7 +474,7 @@ export function createDeliveryHeartbeatContinuation(orpc: ORPCClient, onError: (
 		inFlight = true
 		try {
 			const { action } = await orpc.delivery.claim(
-				{ supportsObservation: true, supportsMergedPublicationRecovery: true },
+				{ supportsObservation: true, supportsMergedPublicationRecovery: true, supportsGithubCheckRetry: true },
 				{ signal: AbortSignal.timeout(15_000) },
 			)
 			if (!action) return

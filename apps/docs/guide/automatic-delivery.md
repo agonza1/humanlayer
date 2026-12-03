@@ -46,6 +46,12 @@ Supply one target object per repository. Inspect state with `humanlayer --local 
 
 `pr-only` performs review/repair and waits for a manual merge before verification and archive. `archive-only` starts with already merged PRs, obtains independent evidence and never merges. Manual-merge and PR-only task instructions and required human checkpoints remain binding.
 
+## Resume after a failed GitHub check
+
+An enrolled single-repository automatic-merge task can resume once when independent review records failed GitHub Actions jobs as its sole blocker. After the normal recovery session finishes, the owning host observes the same PR and verifies that the named workflow jobs succeeded on the exact reviewed commit. HumanLayer then runs strict checkout inspection and uses one remaining independent review pass. It checks GitHub again before the merge and verifies the merge before archiving.
+
+HumanLayer observes existing check runs. It does not rerun CI or reset the review or recovery budget. A changed PR head, new task activity, open owner decision, unknown writer, review finding, or approval veto still requires attention. Older reviews without structured check evidence remain in attention.
+
 ## Publication and blocker alerts
 
 The board and `humanlayer board` show the separate Describe PR session as queued, running or blocked on the same task. Describe PR stays in Implementation while publication is in progress. A session waiting for approval or capacity can resume and proceed to independent Review after GitHub verification.

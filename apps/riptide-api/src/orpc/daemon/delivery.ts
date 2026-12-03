@@ -18,6 +18,7 @@ import {
 	reconcileImplementation,
 } from '../../db/implementation-reconciliation'
 import { enrollProjectDelivery } from '../../db/project-delivery'
+import { activeTaskAttention } from '../../db/task-attention'
 import { lockDueTaskAttention } from '../../db/task-attention'
 import { TaskDiffService } from '../../effects/services/task-diff-durable-streams/task-diff-durable-streams.service'
 import { dispatchDeliveryAlerts } from '../../lib/dispatch-delivery-alerts'
@@ -62,6 +63,7 @@ export const claimDeliveryProcedure = daemonBase.delivery.claim
 					task,
 					input.supportsObservation === true,
 					input.supportsMergedPublicationRecovery === true,
+					input.supportsGithubCheckRetry === true,
 				)
 				if (action && action.kind !== 'observe') return withTaskAttention(action)
 				const updated = await lockDeliveryTask(tx, task.id, organizationId)
@@ -200,6 +202,7 @@ export const validateDeliveryProcedure = daemonBase.delivery.validate
 				delivery.phase !== 'merge' ||
 				delivery.lease?.id !== input.leaseId ||
 				delivery.lease.kind !== 'merge' ||
+				(delivery.githubCheckRetryStarted && (!delivery.lease.githubCheckRetry || activeTaskAttention(task))) ||
 				delivery.lease.expiresAt < Date.now()
 			)
 				return { authorized: false }

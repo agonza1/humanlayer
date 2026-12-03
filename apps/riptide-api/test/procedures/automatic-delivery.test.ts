@@ -154,8 +154,8 @@ describe('Persisted automatic delivery', () => {
 		const locked = <A>(
 			fn: (tx: Parameters<typeof claimTaskDelivery>[0], row: typeof tasks.$inferSelect) => Promise<A>,
 		) => db.transaction(async (tx) => fn(tx, (await lockDeliveryTask(tx, taskId, organizationId))!))
-		const claim = (supportsObservation = false) =>
-			locked((tx, row) => claimTaskDelivery(tx, row, supportsObservation))
+		const claim = (supportsObservation = false, supportsGithubCheckRetry = false) =>
+			locked((tx, row) => claimTaskDelivery(tx, row, supportsObservation, false, supportsGithubCheckRetry))
 		const state = async () => {
 			const [row] = await db.select().from(tasks).where(eq(tasks.id, taskId))
 			return decodeDelivery(row!.automatic_delivery)!
@@ -904,6 +904,74 @@ describe('Persisted automatic delivery', () => {
 			.set({ automatic_delivery: { ...(await f.state()), managedAt: Date.now() - 61_000 } })
 			.where(eq(tasks.id, f.taskId))
 	}
+
+	it.each(['clean', 'repair'] as const)(
+		'resumes at the same head and respects a subsequent %s verdict',
+		async (verdict) => {
+			const f = await fixture()
+			await f.reachReview()
+			const checks = [{ workflow: 'CI', job: 'test' }]
+			expect(await f.review({ verdict: 'blocked', githubCheckBlockers: checks })).toBe(true)
+			await f.idle()
+			await f.claim()
+			await f.idle()
+			await f.claim()
+			const blocked = await f.state()
+			expect(blocked).toMatchObject({
+				phase: 'attention',
+				managedSessionId: null,
+				recoveryAttempts: 1,
+				passes: 1,
+			})
+			const observed = { ...head, draft: false, githubChecksPassed: true as const }
+			for (const result of [
+				{ ...head, draft: false },
+				{ ...observed, sha: 'b'.repeat(40) },
+				{ ...observed, draft: true },
+			]) {
+				await makeObservationDue(f)
+				const observation = await f.claim(true, true)
+				expect(observation).toMatchObject({ kind: 'observe', githubCheckRetry: checks })
+				expect(await f.complete(observation!.leaseId, [result])).toBe(true)
+				expect((await f.state()).phase).toBe('attention')
+			}
+			await makeObservationDue(f)
+			const observation = await f.claim(true, true)
+			expect(await f.complete(observation!.leaseId, [observed])).toBe(true)
+			expect(await f.complete(observation!.leaseId, [observed])).toBe(false)
+			expect(await f.claim(true)).toBeNull()
+			expect(await f.state()).toMatchObject({
+				phase: 'inspect',
+				githubCheckRetryStarted: true,
+				recoveryAttempts: 1,
+				passes: 1,
+			})
+			const inspect = await f.claim(true, true)
+			expect(inspect?.kind).toBe('inspect')
+			expect(await f.complete(inspect!.leaseId)).toBe(true)
+			expect(await f.state()).toMatchObject({ phase: 'review', passes: 2, reviews: blocked.reviews })
+			if (verdict === 'repair') {
+				const findings = [
+					{ priority: 'P2', verified: true, related: true, detail: 'Requires an implementation change' },
+				] as const
+				const sessionIds = (await f.state()).deliverySessionIds
+				expect(await f.review({ verdict, findings: [...findings] })).toBe(true)
+				await f.idle()
+				expect(await f.claim(true, true)).toBeNull()
+				const state = await f.state()
+				expect(state).toMatchObject({ phase: 'attention', deliverySessionIds: sessionIds, recoveryAttempts: 1 })
+				expect(state.reviews.at(-1)?.findings).toEqual(findings)
+				return
+			}
+			expect(await f.review()).toBe(true)
+			await f.idle()
+			const reinspection = await f.claim(true, true)
+			expect(reinspection?.kind).toBe('inspect')
+			expect(await f.complete(reinspection!.leaseId)).toBe(true)
+			const merge = await f.claim(true, true)
+			expect(merge).toMatchObject({ kind: 'merge', githubCheckRetry: checks })
+		},
+	)
 
 	async function exhaustPublicationCheckout(f: Awaited<ReturnType<typeof alertFixture>>) {
 		expect((await f.heartbeat()).action).toBeNull()
