@@ -321,6 +321,34 @@ describe('Authored task attention', () => {
 		})
 	})
 
+	it('reminds about owner input after 24 hours and retains the original notice', async () => {
+		const f = await fixture('both')
+		const initialSends = sends.length
+		await f.set(ownerInput)
+		await f.heartbeat()
+		const first = (await f.read()).task_attention!
+		expect(first.notice?.slack.status).toBe('delivered')
+		await f.heartbeat()
+		expect(sends.length).toBe(initialSends + 1)
+		await db
+			.update(tasks)
+			.set({
+				task_attention: {
+					...first,
+					notice: { ...first.notice!, reservedAt: Date.now() - 24 * 60 * 60_000 - 1 },
+				},
+			})
+			.where(eq(tasks.id, f.taskId))
+		await Promise.all([f.heartbeat(), f.heartbeat()])
+		const reminded = (await f.read()).task_attention!
+		expect(sends.length).toBe(initialSends + 2)
+		expect(reminded.notice?.id).toBe(first.notice?.id)
+		expect(reminded.notice?.reminder?.slack.status).toBe('delivered')
+		await call(acknowledgeTaskAttentionProcedure, { taskId: f.taskId, ...key(reminded) }, f.api())
+		await f.heartbeat()
+		expect(sends.length).toBe(initialSends + 2)
+	})
+
 	it('processes a due external follow-up once on the idle owner host and keeps both confirmed receipts', async () => {
 		const f = await fixture('both')
 		const initialSends = sends.length

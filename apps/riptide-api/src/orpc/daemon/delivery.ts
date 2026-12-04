@@ -166,7 +166,7 @@ export const completeDeliveryProcedure = daemonBase.delivery.complete
 			)
 			const updated = await lockDeliveryTask(tx, task.id, organizationId)
 			const alerts =
-				accepted && observation && updated
+				accepted && updated && (observation || decodeDelivery(updated.automatic_delivery)?.manualMergeNotice)
 					? await reserveDeliveryBlockerAlerts(tx, updated, { checkReminder: true })
 					: []
 			return { accepted, archived: updated?.archived === true, alerts }

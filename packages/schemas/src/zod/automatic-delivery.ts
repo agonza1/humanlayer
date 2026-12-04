@@ -151,6 +151,8 @@ const BlockerAlertReceiptsSchema = z.object({
 	standingSlackAttempt: z.string().optional(),
 })
 
+export const BOARD_REMINDER_INTERVAL_MS = 24 * 60 * 60_000
+
 export const DeliveryBlockerAlertSchema = BlockerAlertReceiptsSchema.extend({
 	openedAt: z.number().optional(),
 	exhaustedAt: z.number().optional(),
@@ -219,6 +221,13 @@ export const AutomaticDeliverySchema = z.object({
 	alertRoutes: DeliveryAlertRoutesSchema.optional(),
 	blockerAlert: DeliveryBlockerAlertSchema.optional(),
 	githubCheckRetryStarted: z.literal(true).optional(),
+	manualMergeNotice: z
+		.object({
+			reviewSessionId: z.uuid(),
+			readyAt: z.number(),
+			blockerAlert: DeliveryBlockerAlertSchema.optional(),
+		})
+		.optional(),
 	lease: z
 		.object({
 			id: z.uuid(),
