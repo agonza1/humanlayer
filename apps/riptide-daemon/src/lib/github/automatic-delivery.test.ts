@@ -366,6 +366,38 @@ describe('Read-only GitHub delivery observation', () => {
 		return { run }
 	}
 
+	it.effect('requires unique completed success for the previously failed jobs at the observed head', () =>
+		Effect.promise(async () => {
+			const matching = { name: 'test', workflowName: 'CI', status: 'COMPLETED', conclusion: 'SUCCESS' }
+			const expected = { ...target, number: hostedPr.number, sha: hostedSha, merged: false }
+			const retry = { ...observed, heads: [expected], githubCheckRetry: [{ workflow: 'CI', job: 'test' }] }
+			for (const [headRefOid, statusCheckRollup, expectedPass] of [
+				[hostedSha, [matching], true],
+				[oldSha, [matching], false],
+				[hostedSha, [], false],
+				[hostedSha, [matching, matching], false],
+				[hostedSha, [{ ...matching, conclusion: 'FAILURE' }], false],
+				[hostedSha, [{ ...matching, status: 'IN_PROGRESS' }], false],
+				[hostedSha, [{ ...matching, workflowName: 'Other' }], false],
+			] as const) {
+				const github = fakeObservation({ byNumber: hostedPr })
+				const result = await executeDeliveryAction(
+					retry,
+					{
+						run: (binary, args, cwd) =>
+							args[0] === 'pr'
+								? Promise.resolve(
+										JSON.stringify({ number: hostedPr.number, headRefOid, statusCheckRollup }),
+									)
+								: github.run(binary, args, cwd),
+					},
+					async () => false,
+				)
+				expect(result[0]?.githubChecksPassed === true).toBe(expectedPass)
+			}
+		}),
+	)
+
 	it.effect('observes a Krisp PR published from another checkout and preserves the dirty checkout guard', () =>
 		Effect.promise(async () => {
 			const commands = fakeObservation()

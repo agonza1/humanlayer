@@ -1,4 +1,5 @@
 import {
+	DeliveryCheckNamesSchema,
 	DeliveryCommitSchema,
 	DeliveryHeadSchema,
 	DeliveryInspectionIssueSchema,
@@ -14,6 +15,7 @@ export const DeliveryActionSchema = z.object({
 	kind: z.enum(['inspect', 'merge', 'archive', 'recover', 'observe']),
 	targets: z.array(DeliveryTargetSchema),
 	heads: z.array(DeliveryHeadSchema),
+	githubCheckRetry: DeliveryCheckNamesSchema.optional(),
 })
 export type DeliveryAction = z.infer<typeof DeliveryActionSchema>
 export const claimDeliveryContract = contractBuilder
@@ -21,6 +23,7 @@ export const claimDeliveryContract = contractBuilder
 		z.object({
 			supportsObservation: z.boolean().optional(),
 			supportsMergedPublicationRecovery: z.boolean().optional(),
+			supportsGithubCheckRetry: z.boolean().optional(),
 		}),
 	)
 	.output(z.object({ action: DeliveryActionSchema.nullable() }))

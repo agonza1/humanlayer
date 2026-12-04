@@ -55,11 +55,17 @@ export function supportsProjectDelivery(repositoryIdentities: readonly string[])
 export const DeliveryCommitSchema = DeliveryTargetSchema.extend({
 	sha: z.string().regex(/^[a-f0-9]{40}$/),
 })
+export const DeliveryCheckNamesSchema = z
+	.array(z.object({ workflow: z.string().min(1).max(255), job: z.string().min(1).max(255) }))
+	.min(1)
+	.max(30)
+
 export const DeliveryHeadSchema = DeliveryCommitSchema.extend({
 	number: z.number().int().positive(),
 	merged: z.boolean(),
 	// Older hosts do not report draft state. Read-only legacy reconciliation requires it.
 	draft: z.boolean().optional(),
+	githubChecksPassed: z.literal(true).optional(),
 })
 export const DELIVERY_CHECKOUT_BLOCKER =
 	'Local checkout has newer/uncommitted work, a different branch, or a different repository'
@@ -91,6 +97,7 @@ export const DeliveryReviewSchema = z.object({
 		)
 		.max(100),
 	evidence: z.string().min(1).max(30000),
+	githubCheckBlockers: DeliveryCheckNamesSchema.optional(),
 })
 const SlackAlertModeSchema = z.enum(['inherit', 'off'])
 
@@ -213,6 +220,7 @@ export const AutomaticDeliverySchema = z.object({
 		.optional(),
 	alertRoutes: DeliveryAlertRoutesSchema.optional(),
 	blockerAlert: DeliveryBlockerAlertSchema.optional(),
+	githubCheckRetryStarted: z.literal(true).optional(),
 	manualMergeNotice: z
 		.object({
 			reviewSessionId: z.uuid(),
@@ -227,6 +235,7 @@ export const AutomaticDeliverySchema = z.object({
 			expiresAt: z.number(),
 			revision: z.string(),
 			canRecoverMergedPublication: z.literal(true).optional(),
+			githubCheckRetry: DeliveryCheckNamesSchema.optional(),
 		})
 		.nullable(),
 })

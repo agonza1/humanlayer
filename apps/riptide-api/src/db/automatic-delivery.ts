@@ -231,6 +231,8 @@ async function launchDeliverySession(
 		prompt = `Delivery mode: ${delivery.mode}. In pr-only mode, the later manual merge is expected; it is not itself a missing prerequisite for technical QA. automaticMergeAllowed may be false in that mode. humanCheckpointsSatisfied covers human checkpoints required before this delivery stage, not the future manual merge. Independently review the complete diff, tests and existing PR reviews/conversations for ${targets}. This is pass ${delivery.passes} of at most three. You are a fresh session, not the implementer/repairer. Use completed current-head automatic review if configured and available; otherwise perform local QA yourself. Do not edit source, commit or push. Verify findings and their PR relevance; related P0/P1/P2 require repair. Unrelated verified P2/P3 remain linked in evidence for follow-up. Unrelated P0/P1, uncertainty, unavailable verification and missing human checkpoints require attention. Read task/repository/company policy: automaticMergeAllowed describes the owning daemon's merge authority, not your own worker role. Do not infer a missing human approval from task opt-in. Use the artifact write tool to save one complete JSON document in the task artifacts directory as delivery-review-${id}.json. The existing daemon sync authenticates the report; do not use or copy an owner CLI login. Shape: ${example}. source is automatic or local-qa; verdict is clean, repair, uncertain or blocked. findings contain priority (P0/P1/P2/P3), verified, related and reproducible detail/permalink. Set both policy booleans truthfully and include actual checks/failures and unresolved material findings in evidence. Never invent a pass. ${safety}`
 	}
 	if (kind === 'review') {
+		prompt +=
+			' For a single-target merge task, only when completed failed GitHub Actions jobs on the exact head are the sole blocker after an otherwise clean review and confirmed human checkpoints, include githubCheckBlockers as an array of exact {workflow, job} name pairs. Do not set it for missing or uncertain evidence, any unresolved findings or veto, or multiple targets.'
 		if (delivery.mergedPublicationRecovery) {
 			prompt +=
 				' This PR already merged. Review the exact merged head against the current task acceptance criteria and record any missing approval or material finding. Do not amend, repair, or push the merged branch.'
@@ -354,6 +356,7 @@ async function reserveDeliveryAction(
 	revision: string,
 	heads = delivery.heads,
 	canRecoverMergedPublication = false,
+	githubCheckRetry?: DeliveryAction['githubCheckRetry'],
 ): Promise<DeliveryAction> {
 	const now = Date.now()
 	const lease = {
@@ -362,12 +365,20 @@ async function reserveDeliveryAction(
 		expiresAt: now + DELIVERY_LEASE_MS,
 		revision,
 		canRecoverMergedPublication: canRecoverMergedPublication ? (true as const) : undefined,
+		githubCheckRetry,
 	}
 	// Also advances the persisted fairness timestamp when no managed session is live.
 	delivery.managedAt = now
 	delivery.lease = lease
 	await saveDelivery(tx, task, delivery, { preserveActivity: kind === 'observe' })
-	return { taskId: task.id, leaseId: lease.id, kind, targets: delivery.targets, heads }
+	return {
+		taskId: task.id,
+		leaseId: lease.id,
+		kind,
+		targets: delivery.targets,
+		heads,
+		githubCheckRetry,
+	}
 }
 
 function attentionObservationHeads(delivery: AutomaticDelivery) {
@@ -425,12 +436,46 @@ function canRecoverMergedPublication(
 	)
 }
 
+function githubCheckBlocker(delivery: AutomaticDelivery) {
+	if (delivery.mode !== 'merge' || delivery.targets.length !== 1 || delivery.heads.length !== 1) return
+	const review = delivery.githubCheckRetryStarted
+		? delivery.reviews.findLast((candidate) => candidate.verdict === 'blocked' && candidate.githubCheckBlockers)
+		: delivery.reviews.at(-1)
+	if (
+		review?.verdict !== 'blocked' ||
+		!review.automaticMergeAllowed ||
+		!review.humanCheckpointsSatisfied ||
+		review.findings.length !== 0 ||
+		!sameDeliveryHeads(review.heads, delivery.heads)
+	)
+		return
+	return review.githubCheckBlockers
+}
+
+function canResumeGithubChecks(
+	task: Task,
+	delivery: AutomaticDelivery,
+	context: Awaited<ReturnType<typeof deliveryContext>>,
+	source: Session,
+) {
+	return (
+		!delivery.githubCheckRetryStarted &&
+		delivery.passes < 3 &&
+		!activeTaskAttention(task) &&
+		source.status === 'ready_for_input' &&
+		source.host_id === delivery.hostId &&
+		context.revision === delivery.workRevision &&
+		context.history.every((session) => session.status === 'ready_for_input')
+	)
+}
+
 /** Called only by the existing authenticated host heartbeat continuation. One atomic action reservation. */
 export async function claimTaskDelivery(
 	tx: Tx,
 	task: Task,
 	supportsObservation = false,
 	supportsMergedPublicationRecovery = false,
+	supportsGithubCheckRetry = false,
 ): Promise<DeliveryAction | null> {
 	const delivery = decodeDelivery(task.automatic_delivery)
 	if (
@@ -467,6 +512,12 @@ export async function claimTaskDelivery(
 			)
 		return null
 	}
+	if (
+		delivery.githubCheckRetryStarted &&
+		delivery.phase !== 'attention' &&
+		(!supportsGithubCheckRetry || activeTaskAttention(task))
+	)
+		return null
 	const recoverCommit = delivery.mode !== 'archive-only' && source.status === 'failed'
 	if (
 		delivery.phase === 'implementation' &&
@@ -524,6 +575,9 @@ export async function claimTaskDelivery(
 			attentionObservationRevision(delivery, context.revision),
 			attentionObservationHeads(delivery),
 			supportsMergedPublicationRecovery,
+			supportsGithubCheckRetry && canResumeGithubChecks(task, delivery, context, source)
+				? githubCheckBlocker(delivery)
+				: undefined,
 		)
 	}
 	if (delivery.lease) {
@@ -647,7 +701,16 @@ export async function claimTaskDelivery(
 	let kind: DeliveryAction['kind'] = 'inspect'
 	if (delivery.phase === 'implementation') kind = 'recover'
 	else if (delivery.phase === 'merge' || delivery.phase === 'archive') kind = delivery.phase
-	return reserveDeliveryAction(tx, task, delivery, kind, context.revision)
+	return reserveDeliveryAction(
+		tx,
+		task,
+		delivery,
+		kind,
+		context.revision,
+		delivery.heads,
+		false,
+		kind === 'merge' && delivery.githubCheckRetryStarted ? githubCheckBlocker(delivery) : undefined,
+	)
 }
 
 export async function acceptDeliveryReview(tx: Tx, task: Task, review: DeliveryReview) {
@@ -695,6 +758,16 @@ export async function acceptDeliveryReview(tx: Tx, task: Task, review: DeliveryR
 			task,
 			delivery,
 			'Independent review found a policy veto on automatic merge.',
+			context.history,
+		)
+		return true
+	}
+	if (delivery.githubCheckRetryStarted && verdict === 'repair') {
+		await deliveryAttention(
+			tx,
+			task,
+			delivery,
+			'Independent review found issues after the GitHub check retry. Repair changes the reviewed head and needs owner attention.',
 			context.history,
 		)
 		return true
@@ -793,6 +866,18 @@ export async function completeTaskDelivery(
 			const checkedAt = Date.now()
 			delivery.attentionObservation = { checkedAt, heads, changedAt: changed ? checkedAt : previous?.changedAt }
 		}
+		const recoverChecks =
+			confirmed &&
+			lease.githubCheckRetry !== undefined &&
+			canResumeGithubChecks(task, delivery, context, source) &&
+			githubCheckBlocker(delivery) !== undefined &&
+			sameDeliveryHeads(heads, delivery.heads) &&
+			heads.every((head) => head.draft === false && head.githubChecksPassed)
+		if (recoverChecks) {
+			delivery.githubCheckRetryStarted = true
+			delivery.phase = 'inspect'
+			delivery.attention = null
+		}
 		if (recoverPublication) {
 			// Reverify the GitHub observation with the ordinary strict checkout inspection first.
 			// This records a single attempt and authorizes no new merge, repair, or retry budget.
@@ -801,9 +886,10 @@ export async function completeTaskDelivery(
 			delivery.workRevision = context.revision
 			delivery.phase = 'inspect'
 		}
-		await saveDelivery(tx, task, delivery, { preserveActivity: !changed && !recoverPublication })
+		await saveDelivery(tx, task, delivery, { preserveActivity: !changed && !recoverPublication && !recoverChecks })
 		return true
 	}
+	if (delivery.githubCheckRetryStarted && activeTaskAttention(task)) return false
 	if (
 		delivery.mergedPublicationRecovery &&
 		(activeTaskAttention(task) || mergedPublicationInvalidation(task, delivery, context.history, source))
@@ -901,6 +987,16 @@ export async function completeTaskDelivery(
 			task,
 			delivery,
 			'The observed merged PR changed before strict verification. Check the exact hosted PR and checkout.',
+			context.history,
+		)
+		return true
+	}
+	if (delivery.githubCheckRetryStarted && !sameDeliveryHeads(delivery.heads, heads)) {
+		await deliveryAttention(
+			tx,
+			task,
+			delivery,
+			'PR changed after retrying the GitHub checks. Review the new head before continuing.',
 			context.history,
 		)
 		return true
