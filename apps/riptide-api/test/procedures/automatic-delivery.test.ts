@@ -1717,6 +1717,9 @@ describe('Persisted automatic delivery', () => {
 			const state = await f.state()
 			const [reviewer] = await db.select().from(sessions).where(eq(sessions.id, state.managedSessionId!))
 			expect(reviewer?.prompt).toContain('Verify each PR’s actual base repository and branch.')
+			expect(reviewer?.prompt).toContain('using the authorized host')
+			expect(reviewer?.prompt).toContain('continue this review and authorized delivery with the local evidence')
+			expect(reviewer?.prompt).toContain('report that exact gate after local verification')
 			expect(reviewer?.prompt).toContain(
 				'For a PR into a fork, verify whether the fork or project has adopted those instructions',
 			)

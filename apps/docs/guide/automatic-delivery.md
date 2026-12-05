@@ -52,6 +52,12 @@ An enrolled single-repository automatic-merge task can resume once when independ
 
 HumanLayer observes existing check runs. It does not rerun CI or reset the review or recovery budget. A changed PR head, new task activity, open owner decision, unknown writer, review finding, or approval veto still requires attention. Older reviews without structured check evidence remain in attention.
 
+## Local verification when GitHub Actions billing blocks jobs
+
+When GitHub confirms a payment issue or spending limit prevented Actions jobs from starting, Describe PR and independent review run the supported checks on the authorized host at the exact PR head. Use repository commands or portable workflow steps for tests, builds, lint and type checks. For a Windows and macOS matrix, run the host-native checks and portable steps from the other jobs. Record the GitHub billing evidence, SHA, host OS, commands, results and missing coverage. Independent review performs its own verification.
+
+Passing local checks let review and authorized delivery continue with partial matrix coverage. If a check fails or no meaningful local verification is possible, report the specific gap. If GitHub or project policy requires a hosted result, finish the local verification and identify the exact gate that still prevents delivery. A job that started and failed follows normal diagnosis. The existing merge, human approval and deployment requirements apply.
+
 ## Publication and blocker alerts
 
 The board and `humanlayer board` show the separate Describe PR session as queued, running or blocked on the same task. Describe PR stays in Implementation while publication is in progress. A session waiting for approval or capacity can resume and proceed to independent Review after GitHub verification.

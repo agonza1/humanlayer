@@ -24,6 +24,7 @@ Create or update the pull request for the current task with a concise descriptio
 
 3. Gather only the context needed to explain the change:
    - Read the ticket and any relevant task artifacts.
+   - If GitHub confirms a payment issue or spending limit prevented Actions jobs from starting, run supported workflow checks on the authorized host at the exact PR head, even when the OS matrix can only be partially covered. Reuse eligible same-head results under the rule above. Record the GitHub billing evidence, SHA, host OS, commands, results and skipped coverage. Continue the handoff when the runnable checks pass. Report any failed local check, absence of meaningful verification or specific required hosted gate.
    - Read the complete PR diff and enough surrounding code to understand behavior and ownership.
    - Use `gh pr view` to collect PR metadata and changed files.
    - Read `{SKILLBASE}/references/show-me.md` for the visual-outline conventions used in the PR body.
