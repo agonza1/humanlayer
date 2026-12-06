@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto'
+
+import { approvals } from '@humanlayer/db/tables/approvals'
 import { conversationEvents } from '@humanlayer/db/tables/conversation-events'
 import { onlineHosts } from '@humanlayer/db/tables/online-hosts'
 import { queuedMessages } from '@humanlayer/db/tables/queued-messages'
@@ -7,6 +10,8 @@ import { tasks } from '@humanlayer/db/tables/tasks'
 import type { DeliveryAction } from '@humanlayer/riptide-api-contract/daemon/delivery'
 import {
 	decodeDelivery,
+	describeManualMergeOffer,
+	ManualMergeChoiceSchema,
 	DELIVERY_CHECKOUT_BLOCKER,
 	DELIVERY_DIAGNOSIS_LABEL,
 	DELIVERY_DIAGNOSIS_MODEL,
@@ -20,10 +25,11 @@ import {
 } from '@humanlayer/schemas/zod/automatic-delivery'
 import { findHostModelCatalogEntry, HostModelCatalogSchema } from '@humanlayer/schemas/zod/model-catalog'
 import * as Sentry from '@sentry/node'
-import { and, desc, eq, gt, notInArray } from 'drizzle-orm'
+import { and, desc, eq, gt, inArray, notInArray } from 'drizzle-orm'
 import type { PgDatabase } from 'drizzle-orm/pg-core'
 import type { PostgresJsQueryResultHKT } from 'drizzle-orm/postgres-js'
 import { uuidv7 } from 'uuidv7'
+import type { z } from 'zod/v4'
 
 import { archiveTaskRows } from './archive-idle-task'
 import { createSessionForLaunch } from './create-session-for-launch'
@@ -228,7 +234,7 @@ async function launchDeliverySession(
 			findings: [],
 			evidence: 'Actual checks, reviewed SHAs, review source/fallback reason and policy assessment',
 		})
-		prompt = `Delivery mode: ${delivery.mode}. In pr-only mode, the later manual merge is expected; it is not itself a missing prerequisite for technical QA. automaticMergeAllowed may be false in that mode. humanCheckpointsSatisfied covers human checkpoints required before this delivery stage, not the future manual merge. Independently review the complete diff, tests and existing PR reviews/conversations for ${targets}. This is pass ${delivery.passes} of at most three. You are a fresh session, not the implementer/repairer. Use completed current-head automatic review if configured and available; otherwise perform local QA yourself. Do not edit source, commit or push. Verify findings and their PR relevance; related P0/P1/P2 require repair. Unrelated verified P2/P3 remain linked in evidence for follow-up. Unrelated P0/P1, uncertainty, verification unavailable outside the billing fallback, and missing human checkpoints require attention. Read task/repository/company policy: automaticMergeAllowed describes the owning daemon's merge authority, not your own worker role. Do not infer a missing human approval from task opt-in. Use the artifact write tool to save one complete JSON document in the task artifacts directory as delivery-review-${id}.json. The existing daemon sync authenticates the report; do not use or copy an owner CLI login. Shape: ${example}. source is automatic or local-qa; verdict is clean, repair, uncertain or blocked. findings contain priority (P0/P1/P2/P3), verified, related and reproducible detail/permalink. Set both policy booleans truthfully and include actual checks/failures and unresolved material findings in evidence. Never invent a pass. ${safety}`
+		prompt = `Delivery mode: ${delivery.mode}. In pr-only mode, the later manual merge is expected; it is not itself a missing prerequisite for technical QA. automaticMergeAllowed may be false in that mode. humanCheckpointsSatisfied covers human checkpoints required before this delivery stage, not the future manual merge. Independently review the complete diff, tests and existing PR reviews/conversations for ${targets}. This is pass ${delivery.passes} of at most three. You are a fresh session, not the implementer/repairer. Use completed current-head automatic review if configured and available; otherwise perform local QA yourself. Do not edit source, commit or push. Verify findings and their PR relevance; related P0/P1/P2 require repair. Unrelated verified P2/P3 remain linked in evidence for follow-up. Unrelated P0/P1, uncertainty, verification unavailable outside the billing fallback, and missing human checkpoints require attention. In PR-only mode, set optionalTestGaps to a list of explicitly optional checks only when they are the sole reason for a blocked verdict. Leave it absent for a failed check, required verification, a missing approval, or any other blocker. Read task/repository/company policy: automaticMergeAllowed describes the owning daemon's merge authority, not your own worker role. Do not infer a missing human approval from task opt-in. Use the artifact write tool to save one complete JSON document in the task artifacts directory as delivery-review-${id}.json. The existing daemon sync authenticates the report; do not use or copy an owner CLI login. Shape: ${example}. source is automatic or local-qa; verdict is clean, repair, uncertain or blocked. findings contain priority (P0/P1/P2/P3), verified, related and reproducible detail/permalink. Set both policy booleans truthfully and include actual checks/failures and unresolved material findings in evidence. Never invent a pass. ${safety}`
 	}
 	if (kind === 'review') {
 		prompt +=
@@ -359,6 +365,7 @@ async function reserveDeliveryAction(
 	heads = delivery.heads,
 	canRecoverMergedPublication = false,
 	githubCheckRetry?: DeliveryAction['githubCheckRetry'],
+	manualMergeDecisionId?: string,
 ): Promise<DeliveryAction> {
 	const now = Date.now()
 	const lease = {
@@ -367,6 +374,7 @@ async function reserveDeliveryAction(
 		expiresAt: now + DELIVERY_LEASE_MS,
 		revision,
 		canRecoverMergedPublication: canRecoverMergedPublication ? (true as const) : undefined,
+		manualMergeDecisionId,
 		githubCheckRetry,
 	}
 	// Also advances the persisted fairness timestamp when no managed session is live.
@@ -396,6 +404,118 @@ function attentionObservationRevision(delivery: AutomaticDelivery, workRevision:
 		delivery.targets,
 		attentionObservationHeads(delivery),
 	])
+}
+
+function manualMergeWorkHash(revision: string) {
+	return createHash('sha256').update(revision).digest('hex')
+}
+
+async function optionalManualMergeReview(
+	tx: Tx,
+	task: Task,
+	delivery: AutomaticDelivery,
+	context: Awaited<ReturnType<typeof deliveryContext>>,
+	heads: DeliveryHead[],
+) {
+	const source = context.history.find((session) => session.id === delivery.sourceSessionId)
+	const review = delivery.reviews.at(-1)
+	if (
+		task.archived ||
+		task.is_draft ||
+		activeTaskAttention(task) ||
+		delivery.authorizedBy !== task.resource_owner_user_id ||
+		delivery.mode !== 'pr-only' ||
+		delivery.phase !== 'attention' ||
+		delivery.recoveryAttempts !== 1 ||
+		delivery.managedSessionId ||
+		!context.allIdle ||
+		context.untracked ||
+		context.revision !== delivery.workRevision ||
+		!source ||
+		source.archived ||
+		source.status !== 'ready_for_input' ||
+		source.host_id !== delivery.hostId ||
+		source.created_by !== task.resource_owner_user_id ||
+		source.resource_owner_user_id !== task.resource_owner_user_id ||
+		context.history.some((session) => session.status === 'lost' || session.status === 'interrupted') ||
+		review?.verdict !== 'blocked' ||
+		!review.humanCheckpointsSatisfied ||
+		!review.optionalTestGaps ||
+		review.findings.length ||
+		review.githubCheckBlockers ||
+		delivery.targets.length !== heads.length ||
+		!sameDeliveryHeads(review.heads, delivery.heads) ||
+		!sameDeliveryHeads(review.heads, heads) ||
+		heads.some((head) => !head.merged || head.draft !== false)
+	)
+		return null
+	const [pendingApproval] = await tx
+		.select({ id: approvals.id })
+		.from(approvals)
+		.where(
+			and(
+				eq(approvals.organization_id, task.organization_id),
+				inArray(
+					approvals.session_id,
+					context.history.map((session) => session.id),
+				),
+				eq(approvals.status, 'pending'),
+			),
+		)
+		.limit(1)
+	return pendingApproval ? null : review
+}
+
+export async function requestManualMergeDecision(
+	tx: Tx,
+	task: Task,
+	offerId: string,
+	decisionId: string,
+	choice: z.infer<typeof ManualMergeChoiceSchema>,
+) {
+	const delivery = decodeDelivery(task.automatic_delivery)
+	if (!delivery || delivery.authorizedBy !== task.resource_owner_user_id) return null
+	const previous = delivery.manualMergeCompletion
+	if (previous?.id === decisionId) {
+		return (
+			previous.status === 'kept-open'
+				? choice.action === 'keep-open'
+				: choice.action === 'complete' && choice.rationale === previous.rationale
+		)
+			? previous
+			: null
+	}
+	const offered = describeManualMergeOffer(delivery)
+	if (!offered || offered.id !== offerId || !delivery.manualMergeOffer) return null
+	const context = await deliveryContext(tx, task, delivery)
+	const review = await optionalManualMergeReview(tx, task, delivery, context, offered.heads)
+	if (!review || manualMergeWorkHash(context.revision) !== delivery.manualMergeOffer.workHash) return null
+	if (previous?.status === 'verifying') return null
+	const fields = {
+		id: decisionId,
+		reviewSessionId: review.sessionId,
+		ownerId: task.resource_owner_user_id,
+		decidedAt: Date.now(),
+		heads: offered.heads,
+		gaps: offered.gaps,
+	}
+	delivery.manualMergeCompletion =
+		choice.action === 'complete'
+			? { ...fields, status: 'verifying', rationale: choice.rationale }
+			: { ...fields, status: 'kept-open' }
+	await saveDelivery(tx, task, delivery)
+	return delivery.manualMergeCompletion
+}
+
+export async function canNotifyManualMergeDecision(tx: Tx, task: Task, delivery: AutomaticDelivery) {
+	const offer = describeManualMergeOffer(delivery)
+	if (!offer || delivery.manualMergeCompletion?.reviewSessionId === delivery.manualMergeOffer?.reviewSessionId)
+		return false
+	const context = await deliveryContext(tx, task, delivery)
+	return Boolean(
+		(await optionalManualMergeReview(tx, task, delivery, context, offer.heads)) &&
+		manualMergeWorkHash(context.revision) === delivery.manualMergeOffer?.workHash,
+	)
 }
 
 function mergedPublicationInvalidation(task: Task, delivery: AutomaticDelivery, history: Session[], source?: Session) {
@@ -559,6 +679,18 @@ export async function claimTaskDelivery(
 			return null
 		}
 		const now = Date.now()
+		const decision = delivery.manualMergeCompletion
+		const pendingDecision = decision?.status === 'verifying' ? decision : undefined
+		if (
+			pendingDecision &&
+			(!(await optionalManualMergeReview(tx, task, delivery, context, pendingDecision.heads)) ||
+				!describeManualMergeOffer(delivery) ||
+				now - pendingDecision.decidedAt > 3 * DELIVERY_LEASE_MS)
+		) {
+			delivery.manualMergeCompletion = { ...pendingDecision, status: 'failed' }
+			await saveDelivery(tx, task, delivery)
+			return null
+		}
 		if (
 			!supportsObservation ||
 			delivery.recoveryAttempts !== 1 ||
@@ -566,7 +698,7 @@ export async function claimTaskDelivery(
 			!context.allIdle ||
 			context.untracked ||
 			(delivery.lease && delivery.lease.expiresAt > now) ||
-			now - delivery.managedAt < ATTENTION_OBSERVATION_INTERVAL_MS
+			(!pendingDecision && now - delivery.managedAt < ATTENTION_OBSERVATION_INTERVAL_MS)
 		)
 			return null
 		return reserveDeliveryAction(
@@ -580,6 +712,7 @@ export async function claimTaskDelivery(
 			supportsGithubCheckRetry && canResumeGithubChecks(task, delivery, context, source)
 				? githubCheckBlocker(delivery)
 				: undefined,
+			pendingDecision?.id,
 		)
 	}
 	if (delivery.lease) {
@@ -864,9 +997,32 @@ export async function completeTaskDelivery(
 			confirmed &&
 			lease.canRecoverMergedPublication === true &&
 			canRecoverMergedPublication(task, delivery, context.history, source, heads)
+		let completionChanged = false
+		const review = confirmed ? await optionalManualMergeReview(tx, task, delivery, context, heads) : null
 		if (confirmed) {
 			const checkedAt = Date.now()
 			delivery.attentionObservation = { checkedAt, heads, changedAt: changed ? checkedAt : previous?.changedAt }
+			const workHash = manualMergeWorkHash(context.revision)
+			if (
+				review &&
+				(delivery.manualMergeOffer?.reviewSessionId !== review.sessionId ||
+					delivery.manualMergeOffer.workHash !== workHash)
+			) {
+				delivery.manualMergeOffer = { id: uuidv7(), reviewSessionId: review.sessionId, workHash }
+				completionChanged = true
+			}
+		}
+		const decision = delivery.manualMergeCompletion
+		if (decision?.status === 'verifying' && lease.manualMergeDecisionId === decision.id) {
+			if (review?.sessionId === decision.reviewSessionId && sameDeliveryHeads(decision.heads, heads)) {
+				delivery.manualMergeCompletion = { ...decision, status: 'completed', verifiedAt: Date.now() }
+				delivery.phase = 'archived'
+				await archiveTaskRows(tx, task.id, task.organization_id, true, true)
+				await saveDelivery(tx, task, delivery)
+				return true
+			}
+			delivery.manualMergeCompletion = { ...decision, status: 'failed' }
+			completionChanged = true
 		}
 		const recoverChecks =
 			confirmed &&
@@ -888,7 +1044,9 @@ export async function completeTaskDelivery(
 			delivery.workRevision = context.revision
 			delivery.phase = 'inspect'
 		}
-		await saveDelivery(tx, task, delivery, { preserveActivity: !changed && !recoverPublication && !recoverChecks })
+		await saveDelivery(tx, task, delivery, {
+			preserveActivity: !changed && !recoverPublication && !recoverChecks && !completionChanged,
+		})
 		return true
 	}
 	if (delivery.githubCheckRetryStarted && activeTaskAttention(task)) return false

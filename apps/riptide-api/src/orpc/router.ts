@@ -223,6 +223,7 @@ import {
 	acknowledgeDeliveryBlockerProcedure,
 	configureDeliveryAlertsProcedure,
 	configureDeliveryProcedure,
+	decideManualMergeProcedure,
 	getDeliveryProcedure,
 	reportDeliveryReviewProcedure,
 } from './api/tasks/delivery'
@@ -444,6 +445,7 @@ export const apiRouter = os.router({
 			acknowledgeBlocker: acknowledgeDeliveryBlockerProcedure,
 			get: getDeliveryProcedure,
 			reportReview: reportDeliveryReviewProcedure,
+			decideManualMerge: decideManualMergeProcedure,
 		},
 		create: createTaskProcedure,
 		createDraft: createTaskDraftEffectProcedure,

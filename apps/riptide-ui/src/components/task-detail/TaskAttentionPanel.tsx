@@ -1,5 +1,6 @@
 import type { Task } from '@humanlayer/db/tables/tasks'
 import { type BoardAttention, type BoardDelivery, describeAuthoredAttention } from '@humanlayer/schemas/task-board'
+import { decodeDelivery, describeManualMergeOffer } from '@humanlayer/schemas/zod/automatic-delivery'
 import {
 	decodeTaskAttention,
 	type TaskAttention,
@@ -86,7 +87,8 @@ function AttentionDetails({ item }: { item: BoardAttention }) {
 type AttentionTask = Pick<
 	Task,
 	'id' | 'resource_owner_user_id' | 'archived' | 'is_draft' | 'project_id' | 'task_attention'
->
+> &
+	Partial<Pick<Task, 'automatic_delivery'>>
 
 export function TaskAttentionPanel({
 	task,
@@ -103,7 +105,10 @@ export function TaskAttentionPanel({
 	const authored = decodeTaskAttention(task.task_attention)
 	const lastResolved =
 		authored?.authorizedBy === task.resource_owner_user_id && authored?.resolvedAt !== undefined ? authored : null
-	if (attention.length === 0 && !delivery && !canEdit && !lastResolved) return null
+	const managed = decodeDelivery(task.automatic_delivery)
+	const mergeOffer = describeManualMergeOffer(managed)
+	const mergeDecision = managed?.manualMergeCompletion
+	if (attention.length === 0 && !delivery && !canEdit && !lastResolved && !mergeOffer && !mergeDecision) return null
 	const editing =
 		authored?.authorizedBy === user?.id && authored?.resolvedAt === undefined ? (authored ?? null) : null
 	return (
@@ -129,8 +134,145 @@ export function TaskAttentionPanel({
 					acknowledgedAt={delivery.alert.acknowledgedAt}
 				/>
 			)}
+			{(mergeOffer || mergeDecision) && (
+				<ManualMergeDecision
+					key={mergeOffer?.id ?? mergeDecision?.id}
+					taskId={task.id}
+					canEdit={canEdit}
+					offer={mergeOffer}
+					record={mergeDecision}
+				/>
+			)}
 			{canEdit && <TaskAttentionActions taskId={task.id} current={editing} />}
 		</section>
+	)
+}
+
+function ManualMergeDecision({
+	taskId,
+	canEdit,
+	offer,
+	record,
+}: {
+	taskId: string
+	canEdit: boolean
+	offer: ReturnType<typeof describeManualMergeOffer>
+	record: NonNullable<ReturnType<typeof decodeDelivery>>['manualMergeCompletion']
+}) {
+	const { client } = useRiptideApi()
+	const [open, setOpen] = useState(false)
+	const [rationale, setRationale] = useState('')
+	const [request, setRequest] = useState<{ id: string; action: 'keep-open' | 'complete' }>()
+	const decision = useMutation({
+		mutationFn: (input: Parameters<typeof client.tasks.delivery.decideManualMerge>[0]) =>
+			client.tasks.delivery.decideManualMerge(input, { context: { silent: true } }),
+		onSuccess: () => {
+			setOpen(false)
+			setRationale('')
+			setRequest(undefined)
+		},
+	})
+	const observed = decision.data?.decision
+	const displayed = record && (!observed || record.decidedAt >= observed.decidedAt) ? record : observed
+	const verified = displayed?.status === 'completed'
+	const verifying = displayed?.status === 'verifying'
+	const details = verified || !offer ? displayed : offer
+
+	function decide(choice: Parameters<typeof client.tasks.delivery.decideManualMerge>[0]['choice']) {
+		if (!offer) return
+		const decisionId = request?.action === choice.action ? request.id : crypto.randomUUID()
+		setRequest({ id: decisionId, action: choice.action })
+		decision.mutate({ taskId, offerId: offer.id, decisionId, choice })
+	}
+
+	return (
+		<div className="grid gap-2">
+			<strong>{verified ? 'Completed with test gaps recorded' : 'Pull request merge'}</strong>
+			{details?.heads.map((head) => (
+				<div key={head.repository + '#' + head.number} className="break-all">
+					<a className="underline" href={`https://github.com/${head.repository}/pull/${head.number}`}>
+						{head.repository} · PR #{head.number}
+					</a>{' '}
+					<code title={head.sha}>{head.sha.slice(0, 12)}</code>
+				</div>
+			))}
+			{details?.gaps.length ? (
+				<ul className="list-disc pl-5">
+					{details.gaps.map((gap, index) => (
+						<li key={index}>{gap}</li>
+					))}
+				</ul>
+			) : null}
+			{verified && <p>Owner’s reason · {displayed.rationale}</p>}
+			{verifying && <p role="status">Waiting for the task host to confirm the merge on GitHub.</p>}
+			{displayed?.status === 'kept-open' && <p>Task kept open.</p>}
+			{displayed?.status === 'failed' && <p role="alert">Could not verify the merge. The task is still open.</p>}
+			{canEdit && offer && !verified && !verifying && (
+				<Dialog
+					open={open}
+					onOpenChange={(next) => {
+						if (!decision.isPending) setOpen(next)
+					}}
+				>
+					<DialogTrigger asChild>
+						<Button variant="outline" size="sm" className="justify-self-start">
+							Complete after manual merge
+						</Button>
+					</DialogTrigger>
+					<DialogContent>
+						<DialogHeader>
+							<DialogTitle>Complete with test gaps?</DialogTitle>
+							<DialogDescription>
+								HumanLayer will verify the merge and keep the gaps on the archived task.
+							</DialogDescription>
+						</DialogHeader>
+						<form
+							onSubmit={(event) => {
+								event.preventDefault()
+								if (rationale.trim()) decide({ action: 'complete', rationale })
+							}}
+							className="grid gap-3"
+						>
+							<ul className="list-disc pl-5 text-sm">
+								{offer.gaps.map((gap, index) => (
+									<li key={index}>{gap}</li>
+								))}
+							</ul>
+							<label className="grid gap-1">
+								Reason for completing
+								<Textarea
+									required
+									maxLength={500}
+									value={rationale}
+									onChange={(event) => {
+										setRationale(event.target.value)
+										setRequest(undefined)
+									}}
+								/>
+							</label>
+							{decision.isError && (
+								<p role="alert">
+									Could not record the decision. Refresh the task to check its merge and test gaps.
+								</p>
+							)}
+							<DialogFooter>
+								<Button
+									variant="outline"
+									type="button"
+									disabled={decision.isPending}
+									onClick={() => decide({ action: 'keep-open' })}
+								>
+									Keep open
+								</Button>
+								<Button type="submit" disabled={!rationale.trim() || decision.isPending}>
+									{decision.isPending ? 'Saving…' : 'Complete with gaps recorded'}
+								</Button>
+							</DialogFooter>
+						</form>
+					</DialogContent>
+				</Dialog>
+			)}
+		</div>
 	)
 }
 

@@ -137,6 +137,10 @@ Review JSON is written through the existing task artifact tool as `delivery-revi
 
 Only all-merged, independently reviewed task branches with unchanged task work and no active or pending sessions can be archived. Reservations survive restarts; an uncertain merge outcome stops for inspection. Archive uses existing reversible task/session archival and diff-stream cleanup. It does not delete worktrees or history. Both active boards have no Done column; archived tasks remain in archived history and can be restored.
 
+### Complete after manual merge
+
+For a PR-only task, the owner can record a decision when HumanLayer observes a merge at the independently reviewed commit and the review identifies only optional test gaps. The task card lists the merged PR and gaps. The existing authorized Slack route sends a concise notice with the task link. You can keep the task open or give a reason to complete it. Completing asks the assigned host to verify the exact PR and commit again before archival. The archived task retains your rationale and the outstanding gaps. Required checks, missing approvals, newer work, and unidentified blockers still need resolution.
+
 ## Restore an archived task
 
 Archival preserves task and session history and worktrees. Restore a task and its associated sessions with the stock CLI:

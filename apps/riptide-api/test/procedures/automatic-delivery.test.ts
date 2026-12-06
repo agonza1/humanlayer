@@ -55,6 +55,7 @@ import { SlackService } from '../../src/effects/services/slack/slack.service'
 import {
 	acknowledgeDeliveryBlockerProcedure,
 	configureDeliveryAlertsProcedure,
+	decideManualMergeProcedure,
 } from '../../src/orpc/api/tasks/delivery'
 import { upsertArtifactProcedure } from '../../src/orpc/daemon/artifacts/upsert'
 import {
@@ -723,7 +724,7 @@ describe('Persisted automatic delivery', () => {
 				created_by_user_id: 'owner',
 			})
 			.returning()
-		const sends: Array<{ channelId: string; threadTs?: string }> = []
+		const sends: Array<{ channelId: string; threadTs?: string; manualMergeOfferId?: string; reason?: string }> = []
 		const slack = Layer.effect(
 			SlackService,
 			Effect.gen(function* () {
@@ -1448,6 +1449,118 @@ describe('Persisted automatic delivery', () => {
 		expect(observation?.changedAt).toBe(result.attentionObservation?.changedAt)
 		expect(f.sends).toHaveLength(1)
 		expect(await f.notices()).toHaveLength(1)
+	})
+
+	async function offerManualCompletion() {
+		const f = await alertFixture()
+		await f.configure({ slackAutomationId: f.slackAutomationId, origin: f.origin })
+		await f.reachReview()
+		await f.review({ verdict: 'blocked', optionalTestGaps: ['Optional Windows smoke test pending'] })
+		await f.idle()
+		await f.heartbeat()
+		await f.idle()
+		await f.heartbeat()
+		await makeObservationDue(f)
+		const observation = (await f.heartbeat(true)).action
+		expect(observation?.kind).toBe('observe')
+		expect(await f.completeObservedMerge(observation!.leaseId)).toEqual({ accepted: true })
+		const offer = (await f.state()).manualMergeOffer
+		expect(offer).toBeDefined()
+		const decide = (
+			choice: { action: 'complete'; rationale: string } | { action: 'keep-open' },
+			userId = 'owner',
+			decisionId = uuidv7(),
+		) =>
+			call(
+				decideManualMergeProcedure,
+				{ taskId: f.taskId, offerId: offer!.id, decisionId, choice },
+				{
+					context: createMockApiContext({
+						auth: createMockApiAuth({ organizationId, userId }),
+						services: { db, dbReadReplica: db },
+					}),
+				},
+			)
+		return { ...f, offer: offer!, decide }
+	}
+
+	it('notifies once and archives only after freshly verifying the exact merged PR selected by its owner', async () => {
+		const f = await offerManualCompletion()
+		const notifications = () => f.sends.filter((send) => send.manualMergeOfferId)
+		expect(notifications()).toEqual([
+			expect.objectContaining({
+				manualMergeOfferId: f.offer.id,
+				reason: 'PR #12 merged. One test gap remains.',
+			}),
+		])
+		await f.heartbeat(true)
+		expect(notifications()).toHaveLength(1)
+		expect((await f.state()).manualMergeOffer?.blockerAlert?.slack).toMatchObject(confirmed)
+		await expect(f.decide({ action: 'keep-open' }, 'other')).rejects.toMatchObject({ code: 'FORBIDDEN' })
+		const action = { action: 'complete', rationale: 'Windows coverage will follow.' } as const
+		const decisionId = uuidv7()
+		expect(await f.decide(action, 'owner', decisionId)).toMatchObject({ decision: { status: 'verifying' } })
+		expect((await f.state()).phase).toBe('attention')
+		const check = (await f.heartbeat(true)).action
+		expect(check).toMatchObject({ kind: 'observe', heads: [head] })
+		expect(await f.completeObservedMerge(check!.leaseId)).toEqual({ accepted: true })
+		expect(await f.decide(action, 'owner', decisionId)).toMatchObject({
+			decision: {
+				status: 'completed',
+				ownerId: 'owner',
+				heads: [mergedHead],
+				verifiedAt: expect.any(Number),
+				rationale: action.rationale,
+				gaps: ['Optional Windows smoke test pending'],
+			},
+		})
+		const [row] = await db.select().from(tasks).where(eq(tasks.id, f.taskId))
+		expect(row?.archived).toBe(true)
+		expect((await f.state()).reviews.at(-1)?.optionalTestGaps).toEqual(['Optional Windows smoke test pending'])
+		expect(notifications()).toHaveLength(1)
+	})
+
+	it('keeps a manual-merge task open when the owner declines or the exact verified head changes', async () => {
+		const f = await offerManualCompletion()
+		expect(await f.decide({ action: 'keep-open' })).toMatchObject({ decision: { status: 'kept-open' } })
+		expect((await f.state()).phase).toBe('attention')
+		await f.decide({ action: 'complete', rationale: 'Defer optional check.' })
+		const check = (await f.heartbeat(true)).action
+		expect(check?.kind).toBe('observe')
+		expect(await f.completeAction(check!.leaseId, [{ ...mergedHead, sha: 'b'.repeat(40) }])).toEqual({
+			accepted: true,
+		})
+		expect((await f.state()).manualMergeCompletion?.status).toBe('failed')
+		const [row] = await db.select().from(tasks).where(eq(tasks.id, f.taskId))
+		expect(row?.archived).toBe(false)
+	})
+
+	it('keeps the task open when an approval arrives during fresh merge verification', async () => {
+		const f = await offerManualCompletion()
+		await f.decide({ action: 'complete', rationale: 'Defer optional check.' })
+		const check = (await f.heartbeat(true)).action
+		expect(check?.kind).toBe('observe')
+		await db.insert(approvals).values({
+			task_id: f.taskId,
+			session_id: f.source.id,
+			organization_id: organizationId,
+			user_id: 'owner',
+			resource_owner_user_id: 'owner',
+			host_id: f.source.host_id,
+			status: 'pending',
+		})
+		expect(await f.completeObservedMerge(check!.leaseId)).toEqual({ accepted: true })
+		expect((await f.state()).manualMergeCompletion?.status).toBe('failed')
+		const [row] = await db.select().from(tasks).where(eq(tasks.id, f.taskId))
+		expect(row?.archived).toBe(false)
+	})
+
+	it('rejects the owner’s previously offered decision after the task changes', async () => {
+		const f = await offerManualCompletion()
+		await db.update(tasks).set({ ticket_description: 'Updated acceptance criteria' }).where(eq(tasks.id, f.taskId))
+		await expect(f.decide({ action: 'complete', rationale: 'Defer optional check.' })).rejects.toMatchObject({
+			code: 'CONFLICT',
+		})
 	})
 
 	it('rejects an expired or superseded observation and fences changes to the task', async () => {

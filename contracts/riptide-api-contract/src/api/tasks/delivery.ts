@@ -3,6 +3,8 @@ import {
 	DeliveryAlertRoutesInputSchema,
 	DeliveryReviewSchema,
 	DeliveryTargetSchema,
+	ManualMergeChoiceSchema,
+	ManualMergeCompletionSchema,
 } from '@humanlayer/schemas/zod/automatic-delivery'
 import { ImplementationReconciliationSchema } from '@humanlayer/schemas/zod/implementation-reconciliation'
 import z from 'zod/v4'
@@ -27,6 +29,18 @@ export const configureDeliveryContract = contractBuilder
 		}),
 	)
 	.output(z.object({ delivery: AutomaticDeliverySchema.nullable() }))
+
+export const decideManualMergeContract = contractBuilder
+	.errors({ CONFLICT: { status: 409 } })
+	.input(
+		z.object({
+			taskId: z.uuidv7(),
+			offerId: z.uuid(),
+			decisionId: z.uuid(),
+			choice: ManualMergeChoiceSchema,
+		}),
+	)
+	.output(z.object({ decision: ManualMergeCompletionSchema }))
 
 export const reportDeliveryReviewContract = contractBuilder
 	.input(

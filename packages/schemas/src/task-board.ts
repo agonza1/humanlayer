@@ -1,6 +1,7 @@
 import { SESSION_STATUSES, type SessionStatus } from './effect/session/session-status'
 import {
 	AutomaticDeliverySchema,
+	describeManualMergeOffer,
 	mergedAttentionObservation,
 	MERGED_PR_ATTENTION,
 	type AutomaticDelivery,
@@ -260,17 +261,23 @@ function describeDelivery(
 				((!latest || sessionActivity(latest) <= observed.checkedAt) &&
 					!sessions.some((session) => livePriority(session.status) > 0)))
 		const diagnosis = delivery.attentionDiagnosis
+		const offer = inReview && describeManualMergeOffer(delivery)
+		const choice = delivery.manualMergeCompletion?.status
 		return {
 			status: 'blocked',
 			reason:
-				inReview && !recovered
-					? MERGED_PR_ATTENTION
-					: diagnosis
-						? [diagnosis.reason, diagnosis.nextAction].join(' ')
-						: delivery.attention,
+				offer && !choice
+					? 'PR merged on GitHub. Review completion with test gaps.'
+					: offer && choice === 'verifying'
+						? 'PR merged on GitHub. Confirming the merge before completion.'
+						: inReview && !recovered
+							? MERGED_PR_ATTENTION
+							: diagnosis
+								? [diagnosis.reason, diagnosis.nextAction].join(' ')
+								: delivery.attention,
 			stage: inReview ? 'in-review' : undefined,
 			publication: inReview ? undefined : delivery.attentionDuringPublication,
-			alert,
+			alert: describeBlockerAlert(offer ? delivery.manualMergeOffer?.blockerAlert : undefined) ?? alert,
 		}
 	}
 
