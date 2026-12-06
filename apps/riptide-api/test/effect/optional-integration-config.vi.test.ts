@@ -188,7 +188,7 @@ describe('SlackService configuration', () => {
 						teamId: 'T_TEST',
 						channelId: 'C_TEST',
 					})
-					.pipe(Effect.provide(Layer.mock(PostgresDb, {}))),
+					.pipe(Effect.provide(Layer.mock(PostgresDb, { client: db }))),
 			).toEqual({ status: 'unavailable' })
 			const installFailure = yield* slack
 				.createInstallUrl({ organizationId: 'org-1', requestedByUserId: 'user-1' })
