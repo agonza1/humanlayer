@@ -44,6 +44,7 @@ describe('artifact upsert Slack dispatch', () => {
 		runtime = createRuntimeWithTestPostgresLayer(db, {
 			slack: Layer.succeed(SlackService, {
 				sendDeliveryBlocker: () => Effect.succeed({ status: 'unavailable' }),
+				configured: true,
 				createInstallUrl: () => Effect.die('createInstallUrl not used'),
 				exchangeCode: () => Effect.die('exchangeCode not used'),
 				getStatus: () => Effect.die('getStatus not used'),
@@ -209,6 +210,7 @@ describe('artifact upsert Slack dispatch', () => {
 			const defectRuntime = createRuntimeWithTestPostgresLayer(db, {
 				slack: Layer.succeed(SlackService, {
 					sendDeliveryBlocker: () => Effect.succeed({ status: 'unavailable' }),
+					configured: true,
 					createInstallUrl: () => Effect.die('createInstallUrl not used'),
 					exchangeCode: () => Effect.die('exchangeCode not used'),
 					getStatus: () => Effect.die('getStatus not used'),
