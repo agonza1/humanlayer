@@ -98,6 +98,7 @@ export const DeliveryReviewSchema = z.object({
 		.max(100),
 	evidence: z.string().min(1).max(30000),
 	githubCheckBlockers: DeliveryCheckNamesSchema.optional(),
+	optionalTestGaps: z.array(z.string().trim().min(1).max(500)).min(1).max(10).optional(),
 })
 const SlackAlertModeSchema = z.enum(['inherit', 'off'])
 
@@ -180,6 +181,33 @@ export const DeliveryAttentionDiagnosisSchema = z
 	})
 	.strict()
 
+const ManualMergeDecisionSchema = z.object({
+	id: z.uuid(),
+	reviewSessionId: z.uuid(),
+	ownerId: z.string().min(1),
+	decidedAt: z.number(),
+	heads: z.array(DeliveryHeadSchema).min(1).max(10),
+	gaps: z.array(z.string().trim().min(1).max(500)).min(1).max(10),
+})
+
+const manualMergeRationale = z.string().trim().min(1).max(500)
+export const ManualMergeChoiceSchema = z.discriminatedUnion('action', [
+	z.object({ action: z.literal('complete'), rationale: manualMergeRationale }),
+	z.object({ action: z.literal('keep-open') }),
+])
+
+export const ManualMergeCompletionSchema = z.discriminatedUnion('status', [
+	ManualMergeDecisionSchema.extend({ status: z.literal('kept-open') }),
+	ManualMergeDecisionSchema.extend({ status: z.literal('verifying'), rationale: manualMergeRationale }),
+	ManualMergeDecisionSchema.extend({ status: z.literal('failed'), rationale: manualMergeRationale }),
+	ManualMergeDecisionSchema.extend({
+		status: z.literal('completed'),
+		rationale: manualMergeRationale,
+		verifiedAt: z.number(),
+	}),
+])
+export type ManualMergeCompletion = z.infer<typeof ManualMergeCompletionSchema>
+
 export const AutomaticDeliverySchema = z.object({
 	version: z.literal(1),
 	authorizedBy: z.string(),
@@ -228,6 +256,15 @@ export const AutomaticDeliverySchema = z.object({
 			blockerAlert: DeliveryBlockerAlertSchema.optional(),
 		})
 		.optional(),
+	manualMergeOffer: z
+		.object({
+			id: z.uuid(),
+			reviewSessionId: z.uuid(),
+			workHash: z.string(),
+			blockerAlert: DeliveryBlockerAlertSchema.optional(),
+		})
+		.optional(),
+	manualMergeCompletion: ManualMergeCompletionSchema.optional(),
 	lease: z
 		.object({
 			id: z.uuid(),
@@ -235,6 +272,7 @@ export const AutomaticDeliverySchema = z.object({
 			expiresAt: z.number(),
 			revision: z.string(),
 			canRecoverMergedPublication: z.literal(true).optional(),
+			manualMergeDecisionId: z.uuid().optional(),
 			githubCheckRetry: DeliveryCheckNamesSchema.optional(),
 		})
 		.nullable(),
@@ -267,6 +305,24 @@ export function sameDeliveryHeads(left: DeliveryHead[], right: DeliveryHead[]): 
 		left.length === right.length &&
 		left.map(key).sort().join('\n') === right.map(key).sort().join('\n')
 	)
+}
+
+export function describeManualMergeOffer(delivery: AutomaticDelivery | null) {
+	const offer = delivery?.manualMergeOffer
+	const review = delivery?.reviews.at(-1)
+	const observation = delivery?.attentionObservation
+	if (
+		delivery?.mode !== 'pr-only' ||
+		delivery.phase !== 'attention' ||
+		!offer ||
+		!observation ||
+		!review?.optionalTestGaps ||
+		review.sessionId !== offer.reviewSessionId ||
+		!sameDeliveryHeads(review.heads, observation.heads) ||
+		observation.heads.some((head) => !head.merged || head.draft !== false)
+	)
+		return null
+	return { id: offer.id, heads: observation.heads, gaps: review.optionalTestGaps }
 }
 
 export function deliveryReviewVerdict(review: DeliveryReview): 'clean' | 'repair' | 'attention' {

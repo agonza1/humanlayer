@@ -2,7 +2,13 @@ import { tasks } from '@humanlayer/db/tables/tasks'
 import { decodeDelivery, type AutomaticDelivery } from '@humanlayer/schemas/zod/automatic-delivery'
 import { eq } from 'drizzle-orm'
 
-import { acceptDeliveryReview, deliveryContext, lockDeliveryTask, saveDelivery } from '../../../db/automatic-delivery'
+import {
+	acceptDeliveryReview,
+	deliveryContext,
+	lockDeliveryTask,
+	requestManualMergeDecision,
+	saveDelivery,
+} from '../../../db/automatic-delivery'
 import {
 	acknowledgeDeliveryBlocker,
 	bindDeliveryAlertRoutes,
@@ -102,6 +108,22 @@ export const getDeliveryProcedure = apiBaseOrgRequired.tasks.delivery.get.handle
 		return { delivery: decodeDelivery(task?.delivery) }
 	},
 )
+
+export const decideManualMergeProcedure = apiBaseOrgRequired.tasks.delivery.decideManualMerge
+	.use(requiresBillingMiddleware)
+	.handler(async ({ input, context, errors }) =>
+		context.services.db.transaction(async (tx) => {
+			const task = await lockDeliveryTask(tx, input.taskId, context.auth.organizationId)
+			if (!task) throw errors.NOT_FOUND()
+			if (task.resource_owner_user_id !== context.auth.userId) throw errors.FORBIDDEN()
+			const decision = await requestManualMergeDecision(tx, task, input.offerId, input.decisionId, input.choice)
+			if (!decision)
+				throw errors.CONFLICT({
+					message: 'Could not record the decision. Refresh the task to check its merge and test gaps.',
+				})
+			return { decision }
+		}),
+	)
 
 export const reportDeliveryReviewProcedure = apiBaseOrgRequired.tasks.delivery.reportReview
 	.use(requiresBillingMiddleware)

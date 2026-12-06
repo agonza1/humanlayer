@@ -10,6 +10,7 @@ import {
 	BOARD_REMINDER_INTERVAL_MS,
 	decodeDelivery,
 	deliveryReviewVerdict,
+	describeManualMergeOffer,
 	mergedAttentionObservation,
 	MERGED_PR_ATTENTION,
 	sameDeliveryHeads,
@@ -33,7 +34,13 @@ import {
 	type LocalSlackTaskAttention,
 	type PrivateSlackFields,
 } from '../lib/local-slack-alert-relay'
-import { deliveryContext, lockDeliveryTask, saveDelivery, type DeliveryTransaction } from './automatic-delivery'
+import {
+	canNotifyManualMergeDecision,
+	deliveryContext,
+	lockDeliveryTask,
+	saveDelivery,
+	type DeliveryTransaction,
+} from './automatic-delivery'
 import {
 	readTaskReconciliation,
 	reconcileImplementation,
@@ -55,6 +62,7 @@ export type SlackBlockerDispatch = {
 	ownerId: string
 	alertId: string
 	taskAttention?: { id: string; hostId: string }
+	manualMergeOfferId?: string
 	teamId: string
 	channelId: string
 	threadTs?: string
@@ -288,6 +296,21 @@ export function groupSlackBlockerSlots(inputs: readonly (SlackDestination & { sl
 	return [...groups.values()]
 }
 
+function manualMergeBlocker(tx: DeliveryTransaction, task: Task) {
+	const delivery = decodeDelivery(task.automatic_delivery)
+	const offer = describeManualMergeOffer(delivery)
+	if (!delivery?.manualMergeOffer || !offer || task.archived || task.is_draft) return null
+	const prs = offer.heads.map((head) => `PR #${head.number}`).join(', ')
+	const reason = `${prs} merged. ${offer.gaps.length === 1 ? 'One test gap remains.' : `${offer.gaps.length} test gaps remain.`}`
+	return {
+		offer,
+		delivery,
+		state: delivery.manualMergeOffer,
+		reason,
+		save: () => saveDelivery(tx, task, delivery),
+	}
+}
+
 function activeBlocker(tx: DeliveryTransaction, task: Task) {
 	if (task.archived || task.is_draft) return null
 	const delivery = decodeDelivery(task.automatic_delivery)
@@ -411,6 +434,7 @@ type AlertMessage = {
 	standingPublication?: boolean
 	taskLabel?: string
 	taskAttention?: SlackBlockerDispatch['taskAttention']
+	manualMergeOfferId?: string
 }
 
 function deliveryMessage(task: Task, blocker: ActiveBlocker, isReminder: boolean): AlertMessage {
@@ -515,6 +539,7 @@ async function reserveAlertDelivery(
 			ownerId: task.resource_owner_user_id,
 			alertId: alert.id,
 			taskAttention: message.taskAttention,
+			manualMergeOfferId: message.manualMergeOfferId,
 			reason: message.slackReason,
 			relayReason: target.standing && message.standingPublication ? 'publication' : message.relayReason,
 			standing: target.standing
@@ -535,6 +560,30 @@ export async function reserveDeliveryBlockerAlerts(
 	task: Task,
 	options: { checkReminder?: boolean } = {},
 ) {
+	const completion = manualMergeBlocker(tx, task)
+	if (completion && (await canNotifyManualMergeDecision(tx, task, completion.delivery))) {
+		const alert = (completion.state.blockerAlert ??= {
+			...pendingAlert(),
+			openedAt: Date.now(),
+			origin: { status: 'unavailable' },
+		})
+		const slack = await effectiveSlack(tx, task, completion.delivery.alertRoutes)
+		const result = await reserveAlertDelivery(
+			tx,
+			task,
+			{
+				routes: completion.delivery.alertRoutes,
+				deliverySessionIds: completion.delivery.deliverySessionIds,
+				manualMergeOfferId: completion.offer.id,
+				nativeReason: completion.reason,
+				slackReason: completion.reason,
+			},
+			alert,
+			slack,
+		)
+		if (result.changed) await completion.save()
+		return result.dispatches
+	}
 	const blocker = activeBlocker(tx, task)
 	if (!blocker) return []
 	const now = Date.now()
@@ -695,7 +744,26 @@ export async function validateSlackBlockerDispatch(
 	let currentAttention: LocalSlackTaskAttention | undefined
 	let guidance: string | undefined
 	let githubUrl = task.ticket_provider === 'github' ? (task.ticket_url ?? undefined) : undefined
-	if (authored) {
+	if (dispatch.manualMergeOfferId) {
+		const completion = manualMergeBlocker(tx, task)
+		if (
+			!completion ||
+			completion.offer.id !== dispatch.manualMergeOfferId ||
+			!completion.state.blockerAlert ||
+			!(await canNotifyManualMergeDecision(tx, task, completion.delivery))
+		)
+			return { slots: [] }
+		alert = dispatchAlert(completion.state.blockerAlert, dispatch.alertId)
+		if (!alert) return { slots: [] }
+		routes = completion.delivery.alertRoutes
+		const [gap] = completion.offer.gaps
+		currentAttention = {
+			kind: 'owner_input',
+			reason: `${completion.reason} ${gap?.replace(/[<>&]/g, ' ') ?? ''}`,
+			responsible: 'Task owner',
+			nextAction: 'Review completion in HumanLayer.',
+		}
+	} else if (authored) {
 		const attention = activeTaskAttention(task)
 		if (
 			!attention ||
@@ -785,7 +853,13 @@ export async function finishSlackBlockerDispatch(
 	if (!task || task.resource_owner_user_id !== dispatch.ownerId) return
 	let alert: AlertDelivery | undefined
 	let save: () => Promise<unknown>
-	if (dispatch.taskAttention) {
+	if (dispatch.manualMergeOfferId) {
+		const delivery = decodeDelivery(task.automatic_delivery)
+		const offer = delivery?.manualMergeOffer
+		if (!delivery || offer?.id !== dispatch.manualMergeOfferId || !offer.blockerAlert) return
+		alert = dispatchAlert(offer.blockerAlert, dispatch.alertId)
+		save = () => saveDelivery(tx, task, delivery)
+	} else if (dispatch.taskAttention) {
 		// Keep a real receipt if an alert was sent just before the owner cleared or acknowledged it.
 		const attention = decodeTaskAttention(task.task_attention)
 		if (
