@@ -263,18 +263,13 @@ function describeDelivery(
 		const diagnosis = delivery.attentionDiagnosis
 		const offer = inReview && describeManualMergeOffer(delivery)
 		const choice = delivery.manualMergeCompletion?.status
+		const blockerReason = diagnosis ? [diagnosis.reason, diagnosis.nextAction].join(' ') : delivery.attention
+		let reason = inReview && !recovered ? MERGED_PR_ATTENTION : blockerReason
+		if (offer && !choice) reason = 'PR merged on GitHub. Review completion with test gaps.'
+		if (offer && choice === 'verifying') reason = 'PR merged on GitHub. Confirming the merge before completion.'
 		return {
 			status: 'blocked',
-			reason:
-				offer && !choice
-					? 'PR merged on GitHub. Review completion with test gaps.'
-					: offer && choice === 'verifying'
-						? 'PR merged on GitHub. Confirming the merge before completion.'
-						: inReview && !recovered
-							? MERGED_PR_ATTENTION
-							: diagnosis
-								? [diagnosis.reason, diagnosis.nextAction].join(' ')
-								: delivery.attention,
+			reason,
 			stage: inReview ? 'in-review' : undefined,
 			publication: inReview ? undefined : delivery.attentionDuringPublication,
 			alert: describeBlockerAlert(offer ? delivery.manualMergeOffer?.blockerAlert : undefined) ?? alert,

@@ -759,7 +759,7 @@ export async function validateSlackBlockerDispatch(
 		const [gap] = completion.offer.gaps
 		currentAttention = {
 			kind: 'owner_input',
-			reason: `${completion.reason} ${gap}`,
+			reason: `${completion.reason} ${gap?.replace(/[<>&]/g, ' ') ?? ''}`,
 			responsible: 'Task owner',
 			nextAction: 'Review completion in HumanLayer.',
 		}
