@@ -17,8 +17,9 @@ import * as HttpClientResponse from 'effect/http/HttpClientResponse'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 
 import { type PostgresDb, PostgresDbLive } from '../../src/effects/services/postgres/postgres-db.service'
-import { SlackService, SlackServiceLiveBase } from '../../src/effects/services/slack/slack.service'
+import { SlackService } from '../../src/effects/services/slack/slack.service'
 import { WorkosService } from '../../src/effects/services/workos/workos.service'
+import { slackServiceLayer } from '../fixtures/slack-service-layer'
 import { makeTestWorkosService } from '../utils/effect-procedure-test-runtime'
 import { requireExternalTestServices } from '../utils/external-test-services'
 import { createTestDb } from '../utils/test-db'
@@ -60,14 +61,23 @@ describe('Slack dispatch threading', () => {
 						)
 					}
 
-					postedBodies.push(readRequestBody(request))
+					const body = readRequestBody(request)
+					postedBodies.push(body)
 					postCounter += 1
 					return HttpClientResponse.fromWeb(
 						request,
-						new Response(JSON.stringify({ ok: true, ts: `111.${postCounter}` }), {
-							status: 200,
-							headers: { 'content-type': 'application/json' },
-						}),
+						new Response(
+							JSON.stringify({
+								ok: true,
+								ts: `111.${postCounter}`,
+								channel: body.channel,
+								message: { thread_ts: body.thread_ts },
+							}),
+							{
+								status: 200,
+								headers: { 'content-type': 'application/json' },
+							},
+						),
 					)
 				}),
 			),
@@ -91,7 +101,7 @@ describe('Slack dispatch threading', () => {
 		})
 
 		runtime = ManagedRuntime.make(
-			Layer.mergeAll(SlackServiceLiveBase, PostgresDbLive(db), workosLayer).pipe(
+			Layer.mergeAll(slackServiceLayer, PostgresDbLive(db), workosLayer).pipe(
 				Layer.provide(Layer.mergeAll(configLayer, httpClientLayer)),
 			),
 		)
@@ -126,6 +136,25 @@ describe('Slack dispatch threading', () => {
 			/^🟦 New Structure Outline · Ada Lovelace\n<[^|>]+\|07-structure-outline\.md>$/,
 		)
 		expect(linkLabels(postedBodies[1])).toEqual(['07-structure-outline.md'])
+	})
+
+	it('returns a confirmed delivery blocker receipt from the Slack response', async () => {
+		const { organization, task } = await seedSlackDispatchRows({ eventTypes: ['comment'] })
+		const receipt = await runtime.runPromise(
+			Effect.gen(function* () {
+				const slack = yield* SlackService
+				return yield* slack.sendDeliveryBlocker({
+					organizationId: organization.id,
+					taskId: task.id,
+					teamId: 'T_TEST',
+					channelId: 'C_TEST',
+					threadTs: '222.1',
+				})
+			}),
+		)
+		expect(postedBodies).toHaveLength(1)
+		expect(postedBodies[0]).toMatchObject({ channel: 'C_TEST', thread_ts: '222.1' })
+		expect(receipt).toEqual({ status: 'delivered', receipt: 'T_TEST/C_TEST/111.1' })
 	})
 
 	it('posts comment events into an existing task thread without broadcast', async () => {
@@ -188,6 +217,7 @@ describe('Slack dispatch threading', () => {
 			organization_id: organization.id,
 			bot_access_token: 'xoxb-test',
 			bot_user_id: 'U_BOT',
+			slack_team_id: 'T_TEST',
 			scopes: 'chat:write',
 			connected_by_user_id: 'admin-1',
 		})

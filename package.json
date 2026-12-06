@@ -17,7 +17,7 @@
     "react-doctor": "0.9.13",
     "rimraf": "^6.0.1",
     "tsx": "4.23.9",
-    "turbo": "2.8.1",
+    "turbo": "2.9.14",
     "typescript": "7.0.2",
     "vitest": "catalog:"
   },
@@ -218,8 +218,8 @@
     "@tiptap/react": "3.22.5",
     "@tiptap/starter-kit": "3.22.5",
     "@tiptap/suggestion": "3.22.5",
-    "prosemirror-model": "1.25.4",
-    "prosemirror-view": "1.41.3",
+    "prosemirror-model": "1.25.11",
+    "prosemirror-view": "1.42.3",
     "fast-xml-parser": ">=5.3.5",
     "protobufjs": ">=7.5.5"
 	}
