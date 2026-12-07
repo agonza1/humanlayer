@@ -52,6 +52,10 @@
 
 {Tell the story in the order that makes it easiest to understand. It may make sense to show files first, or it may make sense to establish a data structure, SQL table, or API contract first. All views and subheadings are optional. Use only the views that help explain the pr, and name or order them based on the change rather than a fixed template. It should be written as one human would write to another. Use `diff` for a focused change to an existing shape. Show the complete target shape in a language-specific or `text` block when it is new, high-level, or clearer without diff notation.}
 
+## Verification
+
+{Include this section when using the GitHub Actions billing fallback. Record the GitHub run or annotation, exact tested SHA, host OS, local commands and results, skipped platform or hosted coverage, and any separately required hosted result that still gates merge. Otherwise omit this section.}
+
 {The footer below closes the body. Take the URL from `$HUMANLAYER_SESSION_URL`, or when that is unset, from the newest `HumanLayer-Session` trailer in the branch's commits; omit the whole footer when neither exists. The badge is what people see; the hidden comment is the same `HumanLayer-Session` trailer the commit stamper writes, so the PR links back to the session that produced it.}
 
 ---

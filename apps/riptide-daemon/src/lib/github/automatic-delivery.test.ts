@@ -190,6 +190,15 @@ describe('Exact-head delivery host adapter', () => {
 			}),
 		)
 	}
+	it.effect('can inspect the exact PR head while GitHub still blocks merge', () =>
+		Effect.promise(async () => {
+			const f = fake({ blocked: true, failed: true })
+			const inspect: DeliveryAction = { ...action, kind: 'inspect' }
+			expect(await executeDeliveryAction(inspect, f.commands, async () => false)).toMatchObject(action.heads)
+			await expect(executeDeliveryAction(action, f.commands, async () => true)).rejects.toThrow()
+			expect(f.mutations).toHaveLength(0)
+		}),
+	)
 	it.effect('returns changed heads for a new review without merging', () =>
 		Effect.promise(async () => {
 			const f = fake({ sha: 'b'.repeat(40) })
