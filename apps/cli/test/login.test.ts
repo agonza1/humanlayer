@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -110,6 +111,30 @@ describe('login session persistence', () => {
 			organization_id: evaluation.organizationId,
 			refresh_token: `refresh-${evaluation.organizationId}`,
 		})
+		for (let processIndex = 0; processIndex < 2; processIndex++) {
+			const child = spawnSync(
+				'bun',
+				[
+					'--no-env-file',
+					'--eval',
+					`import { resolveWorkOSToken } from ${JSON.stringify(new URL('../src/auth/index.ts', import.meta.url).href)};
+					globalThis.fetch = () => { throw new Error('Unexpected network request in fresh process') };
+					console.log(JSON.stringify(await resolveWorkOSToken('dev', ${JSON.stringify(config)})));`,
+				],
+				{
+					cwd: directory,
+					env: { PATH: process.env.PATH, HUMANLAYER_RIPTIDE_HOME: directory },
+					encoding: 'utf8',
+					timeout: 10_000,
+				},
+			)
+			expect(child.error).toBeUndefined()
+			expect(child.status, child.stderr).toBe(0)
+			expect(JSON.parse(child.stdout)).toEqual({
+				...fakeSession(evaluation.organizationId),
+				expires_at: expect.any(Number),
+			})
+		}
 	})
 
 	it('preserves the existing login when the refresh does not match the selection', async () => {
