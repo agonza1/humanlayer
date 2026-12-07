@@ -343,12 +343,13 @@ function activeBlocker(tx: DeliveryTransaction, task: Task) {
 		delivery.heads.some((head) => !head.merged) &&
 		!activeTaskAttention(task)
 	) {
+		const reason = 'Independent review is complete. Check any remaining merge requirements on GitHub.'
 		return {
 			state: ready,
 			delivery,
 			routes: delivery.alertRoutes,
-			reason: 'The reviewed pull request is ready for manual merge.',
-			slackReason: 'The reviewed pull request is ready for manual merge.',
+			reason,
+			slackReason: reason,
 			relayReason: undefined,
 			relayBlocker: undefined,
 			deliverySessionIds: delivery.deliverySessionIds,
@@ -448,7 +449,7 @@ function deliveryMessage(task: Task, blocker: ActiveBlocker, isReminder: boolean
 		standingPublication: blocker.heldDescribePR !== undefined,
 		taskLabel:
 			blocker.mergeReadyAt !== undefined
-				? 'Ready to merge · ' + task.name
+				? 'Review complete · ' + task.name
 				: isReminder
 					? '24h reminder · ' + task.name
 					: task.name,

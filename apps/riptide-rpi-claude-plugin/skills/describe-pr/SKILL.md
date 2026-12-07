@@ -22,8 +22,9 @@ Create or update the pull request for the current task with a concise descriptio
 
 3. Gather only the context needed to explain the change:
    - Read the ticket and relevant task artifacts, including implementation evidence: exact tested SHA, actual check results, and blocked or unperformed verification. Never infer a pass.
-   - Reuse successful implementation verification for the exact unchanged clean commit, command, directory, scope, and finding generation. Use Bash's verification execution class when available; it records and checks evidence across the handoff. Do not blindly rerun full monorepo quality, typecheck, or test suites. Changed commits, dirty inputs, or new findings require affected checks again; failed, cancelled, and timed-out checks are not passes. Missing evidence remains missing. Independent QA must execute independently, and required exact-head hosted CI still applies.
-   - If GitHub confirms a payment issue or spending limit prevented Actions jobs from starting, run supported workflow checks on the authorized host at the exact PR head, even when the OS matrix can only be partially covered. Reuse eligible same-head results under the rule above. Record the GitHub billing evidence, SHA, host OS, commands, results and skipped coverage. Continue the handoff when the runnable checks pass. Report any failed local check, absence of meaningful verification or specific required hosted gate.
+   - Reuse successful implementation verification for the exact unchanged clean commit, command, directory, scope, and finding generation. Use Bash's verification execution class when available; it records and checks evidence across the handoff. Do not blindly rerun full monorepo quality, typecheck, or test suites. Changed commits, dirty inputs, or new findings require affected checks again; failed, cancelled, and timed-out checks are not passes. Missing evidence remains missing. Independent QA performs its own verification.
+   - If an Actions run or check annotation for the exact PR head confirms a payment issue or spending limit prevented jobs from starting, run the applicable tests, builds, lint and type checks supported by the authorized local host. Include portable steps from other matrix jobs and reuse eligible same-head results under the rule above. Record the GitHub billing evidence, exact SHA, host OS, commands, outcomes and skipped coverage in the saved task artifact and the PR's **Verification** section.
+   - When meaningful local verification passes, continue the handoff with partial matrix coverage and report any actual hosted merge gate separately. Describe the resulting coverage gaps without waiting for billing to clear. A failed local check, a job that ran and failed, an unknown CI failure or no meaningful local verification still requires diagnosis. Preserve GitHub protections, explicit project verification requirements and required human approvals.
    - Read the complete PR diff and enough surrounding code to understand behavior and ownership.
    - Use `gh pr view` to collect PR metadata and changed files.
    - Read `{SKILLBASE}/references/show-me.md` for the visual-outline conventions used in the PR body.
@@ -39,7 +40,7 @@ Create or update the pull request for the current task with a concise descriptio
      - Call-tree, call-stack, control-flow, or data-flow changes.
    - Prefer `diff` blocks when showing changes to an existing shape. Show the complete target shape when most of it is new or diff notation would obscure ownership or order.
    - Keep each view focused on the calls, files, fields, components, and boundaries a reviewer needs. Omit categories that did not change.
-   - Include the actual check commands and outcomes, tested SHA, and known verification blockers in **Verification**. State when evidence is unavailable; do not invent results.
+   - Include the actual check commands and outcomes, tested SHA, and known verification blockers in **Verification**. Include the billing fallback evidence and skipped coverage when applicable. State when evidence is unavailable.
    - Do not add walkthrough artifacts, exhaustive implementation narratives, changelog text, or plan-deviation sections.
 
 5. Stamp the session trailer:
@@ -57,7 +58,7 @@ Create or update the pull request for the current task with a concise descriptio
 7. Inspect the current head and findings immediately:
    - Read the PR's exact remote head SHA, mergeability, and outstanding review findings. Honor the repository's required tests, reviews, merge limits, and other explicit gates.
    - Recheck affected verification if the head changed since the evidence was gathered, or new findings arrived. Preserve material findings and report pending, failed, unavailable, or unknown required gates honestly.
-   - Do not add fixed waits, watch CI indefinitely, or repeat checks/reviews of an unchanged head without new evidence. Return any remaining blocker to the owning workflow; this handoff does not waive a required gate or authorize a merge.
+   - Do not add fixed waits, watch CI indefinitely, or repeat checks or reviews of an unchanged head without new evidence. Report remaining verification blockers and separately required merge gates to the owning workflow. A billing coverage gap with passing local verification can proceed to independent review.
 
 8. Report completion:
    - Read key task artifacts briefly to capture their cloud URLs and read `{SKILLBASE}/references/describe_pr_final_answer.md`.

@@ -1264,6 +1264,29 @@ describe('Persisted automatic delivery', () => {
 		}
 	})
 
+	it('marks the reviewed head ready with passing local checks and partial Actions billing coverage', async () => {
+		const f = await fixture('pr-only')
+		await f.reachReview()
+		const evidence = [
+			'Actions run 123: Windows test and release build did not start due to a confirmed spending limit.',
+			`Exact head ${head.sha} on macOS arm64: bun run typecheck and bun run test passed.`,
+			'Skipped Windows packaging: the command requires Windows.',
+		].join('\n')
+		expect(await f.review({ automaticMergeAllowed: false, evidence })).toBe(true)
+		await f.idle()
+		const refresh = await f.claim(false, true)
+		expect(refresh?.kind).toBe('inspect')
+		await f.complete(refresh!.leaseId)
+
+		const ready = await f.state()
+		const review = ready.reviews.at(-1)
+		expect(review).toMatchObject({ verdict: 'clean', source: 'local-qa', heads: [head], evidence })
+		expect(review?.githubCheckBlockers).toBeUndefined()
+		expect(ready).toMatchObject({ attention: null, passes: 1, recoveryAttempts: 0 })
+		expect(ready.manualMergeNotice).toMatchObject({ reviewSessionId: review?.sessionId })
+		expect(await f.claim(false, true)).toMatchObject({ kind: 'inspect' })
+	})
+
 	it('alerts on the exact manual-merge head after 24 hours and stops after merge', async () => {
 		const f = await alertFixture()
 		await f.configure({ slackAutomationId: f.slackAutomationId, origin: f.origin })
@@ -1293,7 +1316,7 @@ describe('Persisted automatic delivery', () => {
 		await refresh()
 		expect(f.sends).toHaveLength(1)
 		expect((await f.state()).manualMergeNotice?.blockerAlert?.slack).toMatchObject(confirmed)
-		expect((await f.notices()).at(-1)?.content).toContain('ready for manual merge')
+		expect((await f.notices()).at(-1)?.content).toContain('Check any remaining merge requirements on GitHub.')
 		await refresh([mergedHead])
 		expect((await f.state()).phase).toBe('archive')
 		expect(f.sends).toHaveLength(1)
@@ -1830,9 +1853,13 @@ describe('Persisted automatic delivery', () => {
 			const state = await f.state()
 			const [reviewer] = await db.select().from(sessions).where(eq(sessions.id, state.managedSessionId!))
 			expect(reviewer?.prompt).toContain('Verify each PR’s actual base repository and branch.')
-			expect(reviewer?.prompt).toContain('using the authorized host')
-			expect(reviewer?.prompt).toContain('continue this review and authorized delivery with the local evidence')
-			expect(reviewer?.prompt).toContain('report that exact gate after local verification')
+			expect(reviewer?.prompt).toContain('inspect the run or check annotations for the exact PR head')
+			expect(reviewer?.prompt).toContain('Do not wait for hosted CI to recover')
+			expect(reviewer?.prompt).toContain(
+				'return a clean review and treat skipped platform and hosted-only coverage as gaps',
+			)
+			expect(reviewer?.prompt).toContain('Exclude jobs that never started due to confirmed billing')
+			expect(reviewer?.prompt).toContain('gates merge separately from technical PR readiness')
 			expect(reviewer?.prompt).toContain(
 				'For a PR into a fork, verify whether the fork or project has adopted those instructions',
 			)

@@ -13,6 +13,10 @@
 - `{file_path}` - [brief description]
 - ...
 
+### Verification
+
+[When using the billing fallback, summarize the exact tested SHA, local results, skipped coverage, and any separately required hosted result that still gates merge. Otherwise omit this section.]
+
 ### Deviations from Plan
 
 [Brief summary of any deviations found, or "No plan file found" / "Implemented as planned"]
