@@ -142,7 +142,23 @@ export async function handleLaunchSession(
 		sessionId: session.id,
 		status: 'launching',
 	})
-	logger.info(`Marked session ${session.id} as launching`)
+	const launchingMessage = `Marked session ${session.id} as launching`
+	if (session.task_id === null) {
+		logger.info(launchingMessage)
+	} else {
+		logger.info(
+			{
+				routing: {
+					entrypoint: 'humanlayer',
+					mode: 'shadow',
+					reason: 'managed_executor',
+					recommended_model: null,
+					effective_model: null,
+				},
+			},
+			launchingMessage,
+		)
+	}
 
 	// Determine execute function based on coding_agent. Exhaustive so a launchable agent can never
 	// fall through to the wrong executor — adding one to LAUNCHABLE_CODING_AGENT_VALUES forces a case here.
