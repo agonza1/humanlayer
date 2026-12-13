@@ -210,6 +210,7 @@ export function DaemonCollectionsLive(options: DaemonCollectionsOptions | Daemon
 			const workspaceSetups = makeWorkspaceSetupsStream(collections, options.hostId)
 
 			return {
+				hostId: options.hostId,
 				current: Effect.succeed(collections),
 				sessionChanges,
 				taskChanges,

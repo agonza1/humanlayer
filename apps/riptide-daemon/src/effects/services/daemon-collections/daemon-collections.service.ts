@@ -14,6 +14,7 @@ export type WorkspaceSetupChangeMessage = CollectionChange<CollectionRow<'worksp
 export type ProviderLoginChangeMessage = CollectionChange<CollectionRow<'providerLoginRequests'>>
 
 export interface DaemonCollectionsService {
+	readonly hostId?: string
 	readonly current: Effect.Effect<DaemonServices['collections']>
 	readonly sessionChanges: Stream.Stream<SessionChangeMessage>
 	readonly taskChanges: Stream.Stream<TaskChangeMessage>

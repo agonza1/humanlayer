@@ -15,6 +15,7 @@ import {
 	type WorkspaceSetupExecutorRequirements,
 } from '@/effects/services/workspace-setup-executor/workspace-setup-executor.service'
 import { Sentry } from '@/instrument'
+import { withWorkspaceCapacity } from '@/lib/storage-pressure'
 import { buildCompatibilityWorkspaceState } from '@/lib/workspace/build-workspace-state'
 import { workspaceSetupStateAllowsSessionLaunch } from '@/lib/workspace/ledger'
 
@@ -225,7 +226,7 @@ export const convergeWorkspace = (
 							)
 						}
 
-						const outcome = yield* runStage(stage, repo, current, input)
+						const outcome = yield* withWorkspaceCapacity(runStage(stage, repo, current, input))
 						const launchWasAllowed = workspaceSetupStateAllowsSessionLaunch(state, input.spec)
 						const nextState = updateLocalState(state, outcome.progress)
 						const launchIsAllowed = workspaceSetupStateAllowsSessionLaunch(nextState, input.spec)
