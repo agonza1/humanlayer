@@ -295,6 +295,16 @@ describe('Persisted automatic delivery', () => {
 		expect(await resume()).toMatchObject({ kind: 'continued' })
 		const [source] = await db.select().from(sessions).where(eq(sessions.id, f.source.id))
 		expect(source).toMatchObject({ status: 'resuming', labels: [{ name: 'rpi:structure', title: 'structure' }] })
+		await db.insert(conversationEvents).values({
+			organization_id: organizationId,
+			task_id: f.taskId,
+			session_id: f.source.id,
+			resource_owner_user_id: owner,
+			event_type: 'message',
+			role: 'user',
+			content: 'Continue through implementation and the PR.',
+			created_at: BigInt(Date.now() + 10),
+		})
 
 		const parsed = {
 			parsedAt: Date.now(),
@@ -644,6 +654,29 @@ describe('Persisted automatic delivery', () => {
 		const f = await fixture('pr-only', uuidv7())
 		const outline = await continueOutline(f)
 		await outline.finish(false)
+		const context = createMockDaemonContext({
+			auth: createMockDaemonAuth({ organizationId, userId: 'owner', hostId: f.source.host_id! }),
+			services: { db, dbReadReplica: db, effectRuntime: createRuntimeWithTestPostgresLayer(db) },
+		})
+		expect(await call(claimDeliveryProcedure, {}, { context })).toMatchObject({ action: null })
+		expect(await f.state()).toBeNull()
+	})
+
+	it('does not inherit the owner handoff after a collaborator continues the outline', async () => {
+		const f = await fixture('pr-only', uuidv7())
+		const outline = await continueOutline(f)
+		await db.insert(conversationEvents).values({
+			organization_id: organizationId,
+			task_id: f.taskId,
+			session_id: f.source.id,
+			resource_owner_user_id: 'owner',
+			event_type: 'message',
+			role: 'user',
+			user_id: 'collaborator',
+			content: 'Open the pull request.',
+			created_at: BigInt(Date.now() + 20),
+		})
+		await outline.finish()
 		const context = createMockDaemonContext({
 			auth: createMockDaemonAuth({ organizationId, userId: 'owner', hostId: f.source.host_id! }),
 			services: { db, dbReadReplica: db, effectRuntime: createRuntimeWithTestPostgresLayer(db) },

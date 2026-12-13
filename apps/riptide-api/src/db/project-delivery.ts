@@ -11,7 +11,7 @@ import {
 	type AutomaticDelivery,
 	type DeliveryTarget,
 } from '@humanlayer/schemas/zod/automatic-delivery'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, isNotNull } from 'drizzle-orm'
 
 import { latestDeliveryMessage, saveDelivery, type DeliveryTransaction } from './automatic-delivery'
 import { hasLabel, readTaskReconciliation } from './implementation-reconciliation'
@@ -36,7 +36,8 @@ async function ownerOutlineHandoff(
 	if (!describePr) return
 
 	// The session-level extraction can outlive a later turn. Require a current
-	// completion message and a continuation by the task owner.
+	// completion message and an attributed continuation. CodeLayer may echo the
+	// prompt on resume without recording an author on that event.
 	const [continuation, kickoff] = await tx
 		.select({ userId: conversationEvents.user_id })
 		.from(conversationEvents)
@@ -46,6 +47,7 @@ async function ownerOutlineHandoff(
 				eq(conversationEvents.session_id, source.id),
 				eq(conversationEvents.event_type, 'message'),
 				eq(conversationEvents.role, 'user'),
+				isNotNull(conversationEvents.user_id),
 			),
 		)
 		.orderBy(desc(conversationEvents.created_at), desc(conversationEvents.id))
