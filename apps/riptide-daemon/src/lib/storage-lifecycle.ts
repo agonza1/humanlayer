@@ -9,8 +9,12 @@ const completion = () => ({ schema_version: 1, completed_at_epoch: Math.floor(Da
 
 /** Never recursively remove a child-controlled tree. Sentinel rechecks live references and age. */
 export async function verificationScratch(root: string, task: string) {
-	const directory = await mkdtemp(join(await realpath(root), `humanlayer-verify-${hash(task).slice(0, 16)}-`))
+	// Sandboxed hosts can inspect the root and resolve owned children without listing siblings.
+	if (!isAbsolute(root) || !(await lstat(root)).isDirectory()) throw new Error('Invalid verification scratch root')
+	const directory = await mkdtemp(join(root, `humanlayer-verify-${hash(task).slice(0, 16)}-`))
 	const initial = await lstat(directory, { bigint: true })
+	if (!initial.isDirectory() || (await realpath(directory)) !== directory)
+		throw new Error('Invalid verification scratch directory')
 	return {
 		directory,
 		async finish(success: boolean) {

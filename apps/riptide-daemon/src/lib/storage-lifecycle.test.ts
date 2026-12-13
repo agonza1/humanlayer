@@ -95,6 +95,13 @@ describe('daemon storage pressure', () => {
 })
 
 describe('owned verification scratch', () => {
+	it('rejects relative and linked roots without allocating through them', async () => {
+		const alias = join(root, 'alias')
+		await symlink(root, alias)
+		await expect(verificationScratch(alias, 'task')).rejects.toThrow('Invalid verification scratch root')
+		await expect(verificationScratch('.', 'task')).rejects.toThrow('Invalid verification scratch root')
+		expect(await readdir(root)).toEqual(['alias'])
+	})
 	it('removes only empty directories and marks only successful leftovers', async () => {
 		const empty = await verificationScratch(root, '../task')
 		await empty.finish(true)
