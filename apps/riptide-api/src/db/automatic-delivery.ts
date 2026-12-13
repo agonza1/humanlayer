@@ -60,6 +60,7 @@ export async function latestDeliveryMessage(tx: Tx, organizationId: string, sess
 		.select({
 			id: conversationEvents.id,
 			role: conversationEvents.role,
+			content: conversationEvents.content,
 			nextStep: conversationEvents.next_step_suggestion,
 		})
 		.from(conversationEvents)

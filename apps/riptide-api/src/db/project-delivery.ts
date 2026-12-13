@@ -26,8 +26,14 @@ async function ownerOutlineHandoff(
 	if (source.status !== 'ready_for_input' || !hasLabel(source, 'rpi:structure')) return
 
 	const latest = await latestDeliveryMessage(tx, organizationId, source.id)
-	const step = latest?.nextStep?.extraction
-	if (latest?.role !== 'assistant' || step?.type !== 'next_step_found' || step.nextStepType !== 'describe-pr') return
+	if (latest?.role !== 'assistant') return
+
+	// The worker message is durable before the asynchronous next-step extractor runs.
+	const step = latest.nextStep?.extraction
+	const describePr = step
+		? step.type === 'next_step_found' && step.nextStepType === 'describe-pr'
+		: latest.content?.trimEnd().endsWith('\n```\n/rpi:describe-pr\n```')
+	if (!describePr) return
 
 	// The session-level extraction can outlive a later turn. Require a current
 	// completion message and a continuation by the task owner.

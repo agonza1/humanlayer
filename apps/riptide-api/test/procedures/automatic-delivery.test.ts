@@ -306,7 +306,7 @@ describe('Persisted automatic delivery', () => {
 				taskReference: '',
 			},
 		}
-		const finish = async (handoff = true) => {
+		const finish = async (handoff = true, saveExtraction = true) => {
 			// Simulate the worker's final message and structured next-step extraction.
 			await db.insert(conversationEvents).values({
 				organization_id: organizationId,
@@ -315,15 +315,17 @@ describe('Persisted automatic delivery', () => {
 				resource_owner_user_id: owner,
 				event_type: 'message',
 				role: 'assistant',
-				content: handoff ? 'Implementation is committed. /rpi:describe-pr' : 'More research is required.',
-				next_step_suggestion: handoff ? parsed : null,
+				content: handoff
+					? 'Implementation is committed.\n\n### Next steps\n\n```\n/rpi:describe-pr\n```'
+					: 'More research is required.',
+				next_step_suggestion: handoff && saveExtraction ? parsed : null,
 				created_at: BigInt(Date.now() + 100),
 			})
 			await db
 				.update(sessions)
 				.set({
 					status: 'ready_for_input',
-					next_step_suggestions: [parsed],
+					next_step_suggestions: saveExtraction ? [parsed] : null,
 				})
 				.where(eq(sessions.id, f.source.id))
 		}
@@ -372,7 +374,8 @@ describe('Persisted automatic delivery', () => {
 				const originalSha = await git('rev-parse', 'HEAD')
 				expect(await git('ls-remote', 'origin', 'refs/heads/feature')).toBe('')
 				if (outline) {
-					await outline.finish()
+					// The completion was saved before next-step extraction.
+					await outline.finish(true, false)
 				} else {
 					await db.update(sessions).set({ status: 'failed' }).where(eq(sessions.id, f.source.id))
 				}
