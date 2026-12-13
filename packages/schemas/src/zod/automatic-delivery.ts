@@ -236,6 +236,8 @@ export const AutomaticDeliverySchema = z.object({
 	deliverySessionIds: z.array(z.uuid()).max(10),
 	workRevision: z.string(),
 	heads: z.array(DeliveryHeadSchema),
+	// A continued outline must pass read-only checkout recovery before PR publication.
+	outlineHandoffEventId: z.uuid().optional(),
 	recoveredCommits: z.array(DeliveryCommitSchema).min(1).max(10).optional(),
 	reviews: z.array(DeliveryReviewSchema).max(3),
 	attention: z.string().nullable(),

@@ -17,6 +17,8 @@ import { slackIntegrations } from '@humanlayer/db/tables/slack-integrations'
 import { slackNotificationAutomations } from '@humanlayer/db/tables/slack-notification-automations'
 import { slackNotificationThreads } from '@humanlayer/db/tables/slack-notification-threads'
 import { tasks } from '@humanlayer/db/tables/tasks'
+import { workspaceRepositoryStatusForUserForHost } from '@humanlayer/db/tables/workspace-repository-status-for-user-for-host'
+import { workspaces } from '@humanlayer/db/tables/workspaces'
 import type { DeliveryAction } from '@humanlayer/riptide-api-contract/daemon/delivery'
 import { describeBoardTask } from '@humanlayer/schemas/task-board'
 import {
@@ -52,6 +54,7 @@ import {
 } from '../../src/db/delivery-blocker-alerts'
 import { guardTaskDeliveryMutation } from '../../src/db/guard-delivery-mutation'
 import { SlackService } from '../../src/effects/services/slack/slack.service'
+import { continueSessionV2Procedure } from '../../src/orpc/api/sessions/v2/continue'
 import {
 	acknowledgeDeliveryBlockerProcedure,
 	configureDeliveryAlertsProcedure,
@@ -199,7 +202,135 @@ describe('Persisted automatic delivery', () => {
 		return { taskId, source: source!, locked, claim, state, idle, complete, reachReview, review }
 	}
 
-	it('recovers an unreported commit across host restarts, repairs on the same branch and reaches the merge gate', async () => {
+	async function continueOutline(f: Awaited<ReturnType<typeof fixture>>, workspace = target) {
+		const owner = 'owner'
+		const repository = {
+			remoteUrl: 'https://github.com/test/delivery.git',
+			repositoryIdentity: 'github.com/test/delivery',
+			defaultBranch: workspace.base,
+			branch: workspace.branch,
+			default: true as const,
+			autoPushBranch: false,
+			copyGlobs: [],
+		}
+		const [project] = await db
+			.insert(projects)
+			.values({
+				name: 'Outline delivery project',
+				organization_id: organizationId,
+				created_by: owner,
+				resource_owner_user_id: owner,
+				delivery_mode: 'merge',
+				repositories: [repository],
+			})
+			.returning()
+		const [projectWorkspace] = await db
+			.insert(workspaces)
+			.values({
+				name: 'Outline delivery workspace',
+				organization_id: organizationId,
+				project_id: project!.id,
+				created_by: owner,
+				resource_owner_user_id: owner,
+				repositories: [repository],
+			})
+			.returning()
+		await db.insert(workspaceRepositoryStatusForUserForHost).values({
+			organization_id: organizationId,
+			project_id: project!.id,
+			workspace_id: projectWorkspace!.id,
+			user_id: owner,
+			host_id: f.source.host_id!,
+			repository_identity: repository.repositoryIdentity,
+			repository_remote_url: repository.remoteUrl,
+			status: 'done',
+			repo_available: true,
+			materialization: { kind: 'worktree', branch: workspace.branch, path: workspace.directory },
+		})
+		await db
+			.update(tasks)
+			.set({
+				project_id: project!.id,
+				workspace_id: projectWorkspace!.id,
+				workflow_type: 'outline_only',
+				automatic_delivery: null,
+				auto_advance_implementation_to_pr: true,
+				delivery_snapshot: { mode: 'merge', authorizedBy: owner, authorizedAt: Date.now() },
+			})
+			.where(eq(tasks.id, f.taskId))
+		await db
+			.update(sessions)
+			.set({
+				status: 'ready_for_input',
+				labels: [{ name: 'rpi:structure', title: 'structure' }],
+			})
+			.where(eq(sessions.id, f.source.id))
+		await db.insert(conversationEvents).values({
+			organization_id: organizationId,
+			task_id: f.taskId,
+			session_id: f.source.id,
+			resource_owner_user_id: owner,
+			event_type: 'message',
+			role: 'user',
+			user_id: owner,
+			content: 'Outline the accepted task.',
+			created_at: BigInt(Date.now() - 1000),
+		})
+		const runtime = createRuntimeWithTestPostgresLayer(db)
+		const procedure = bindProcedureToRuntime(continueSessionV2Procedure, runtime)
+		const context = createMockApiContext({
+			auth: createMockApiAuth({ organizationId, userId: owner }),
+			services: { db, dbReadReplica: db, effectRuntime: runtime },
+		})
+		const resume = () =>
+			call(
+				procedure,
+				{
+					sessionId: f.source.id,
+					intent: 'send',
+					text: 'Continue through implementation and the PR.',
+				},
+				{ context },
+			)
+		expect(await resume()).toMatchObject({ kind: 'continued' })
+		const [source] = await db.select().from(sessions).where(eq(sessions.id, f.source.id))
+		expect(source).toMatchObject({ status: 'resuming', labels: [{ name: 'rpi:structure', title: 'structure' }] })
+
+		const parsed = {
+			parsedAt: Date.now(),
+			extraction: {
+				type: 'next_step_found' as const,
+				nextStepType: 'describe-pr' as const,
+				nextStepPrompt: '/rpi:describe-pr',
+				nextStepSummary: 'Describe PR',
+				taskReference: '',
+			},
+		}
+		const finish = async (handoff = true) => {
+			// Simulate the worker's final message and structured next-step extraction.
+			await db.insert(conversationEvents).values({
+				organization_id: organizationId,
+				task_id: f.taskId,
+				session_id: f.source.id,
+				resource_owner_user_id: owner,
+				event_type: 'message',
+				role: 'assistant',
+				content: handoff ? 'Implementation is committed. /rpi:describe-pr' : 'More research is required.',
+				next_step_suggestion: handoff ? parsed : null,
+				created_at: BigInt(Date.now() + 100),
+			})
+			await db
+				.update(sessions)
+				.set({
+					status: 'ready_for_input',
+					next_step_suggestions: [parsed],
+				})
+				.where(eq(sessions.id, f.source.id))
+		}
+		return { finish, resume }
+	}
+
+	async function finishCommittedDeliveryAfterRestart(flow: 'failed implementation' | 'continued outline') {
 		const directory = await mkdtemp(join(tmpdir(), 'delivery-exit-'))
 		try {
 			const workspace = { ...target, directory }
@@ -218,6 +349,7 @@ describe('Persisted automatic delivery', () => {
 				await git('push', 'origin', 'main')
 				await git('switch', '-c', target.branch)
 				const f = await fixture('merge', uuidv7(), workspace)
+				const outline = flow === 'continued outline' ? await continueOutline(f, workspace) : null
 				await db
 					.update(sessions)
 					.set({
@@ -239,7 +371,11 @@ describe('Persisted automatic delivery', () => {
 				).rejects.toMatchObject({ code: 42 })
 				const originalSha = await git('rev-parse', 'HEAD')
 				expect(await git('ls-remote', 'origin', 'refs/heads/feature')).toBe('')
-				await db.update(sessions).set({ status: 'failed' }).where(eq(sessions.id, f.source.id))
+				if (outline) {
+					await outline.finish()
+				} else {
+					await db.update(sessions).set({ status: 'failed' }).where(eq(sessions.id, f.source.id))
+				}
 
 				const hostId = f.source.host_id!
 				const effectRuntime = createRuntimeWithTestPostgresLayer(db)
@@ -286,28 +422,28 @@ describe('Persisted automatic delivery', () => {
 							'--no-env-file',
 							'-e',
 							`
-						import { execFileSync } from 'node:child_process'
-						import { executeDeliveryAction, inspectCommittedImplementation } from ${JSON.stringify(adapter)}
-						const [action, prs, discardReply] = process.argv.slice(1).map(value => JSON.parse(value))
-						const commands = {
-							run: async (binary, args, cwd) => {
-								if (binary === 'git' && args[0] === 'remote') return 'https://github.com/test/delivery.git'
-								if (binary === 'git') return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
-								if (args[0] !== 'pr' || args[1] !== 'list') throw Error('Unexpected GitHub mutation')
-								return JSON.stringify(prs.map(pr => ({
-									number: pr.number,
-									headRefOid: execFileSync('git', ['rev-parse', 'refs/remotes/origin/' + pr.branch], { cwd, encoding: 'utf8' }).trim(),
-									headRefName: pr.branch, baseRefName: pr.base, state: 'OPEN',
-									isDraft: false, mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', labels: [],
-								})))
-							},
-						}
-						const evidence = action.kind === 'recover'
-							? { heads: [], recoveredCommits: await inspectCommittedImplementation(action.targets, commands) }
-							: { heads: await executeDeliveryAction(action, commands, async () => { throw Error('Unexpected merge') }) }
-						if (discardReply) process.exit(43)
-						console.log(JSON.stringify(evidence))
-					`,
+					import { execFileSync } from 'node:child_process'
+					import { executeDeliveryAction, inspectCommittedImplementation } from ${JSON.stringify(adapter)}
+					const [action, prs, discardReply] = process.argv.slice(1).map(value => JSON.parse(value))
+					const commands = {
+						run: async (binary, args, cwd) => {
+							if (binary === 'git' && args[0] === 'remote') return 'https://github.com/test/delivery.git'
+							if (binary === 'git') return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+							if (args[0] !== 'pr' || args[1] !== 'list') throw Error('Unexpected GitHub mutation')
+							return JSON.stringify(prs.map(pr => ({
+								number: pr.number,
+								headRefOid: execFileSync('git', ['rev-parse', 'refs/remotes/origin/' + pr.branch], { cwd, encoding: 'utf8' }).trim(),
+								headRefName: pr.branch, baseRefName: pr.base, state: 'OPEN',
+								isDraft: false, mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', labels: [],
+							})))
+						},
+					}
+					const evidence = action.kind === 'recover'
+						? { heads: [], recoveredCommits: await inspectCommittedImplementation(action.targets, commands) }
+						: { heads: await executeDeliveryAction(action, commands, async () => { throw Error('Unexpected merge') }) }
+					if (discardReply) process.exit(43)
+					console.log(JSON.stringify(evidence))
+				`,
 							JSON.stringify(action),
 							JSON.stringify(prs),
 							JSON.stringify(discardReply),
@@ -337,8 +473,11 @@ describe('Persisted automatic delivery', () => {
 					working_directory: directory,
 					prompt: expect.stringContaining(originalSha),
 				})
+				expect((await worker())?.prompt).toContain('Reuse that authorization without asking again')
 				expect(await claim()).toBeNull()
 				expect(await history()).toHaveLength(2)
+				expect(await db.select().from(approvals).where(eq(approvals.task_id, f.taskId))).toEqual([])
+				// The test publication worker pushes to real local Git. GitHub is the fixture below.
 				await git('push', '-u', 'origin', target.branch)
 				prs.push({ ...workspace, number: head.number, merged: false })
 				await f.idle()
@@ -391,7 +530,9 @@ describe('Persisted automatic delivery', () => {
 				expect(await f.state()).toMatchObject({ phase: 'review', passes: 2, heads: [{ sha: repairedSha }] })
 				expect(await worker()).toMatchObject({ prompt: expect.stringContaining(repairedSha) })
 				expect(
-					await f.review({ heads: [{ ...workspace, number: head.number, sha: originalSha, merged: false }] }),
+					await f.review({
+						heads: [{ ...workspace, number: head.number, sha: originalSha, merged: false }],
+					}),
 				).toBe(false)
 				expect(await git('show', `${repairedSha}:answer.txt`)).toBe('correct')
 				expect(await f.review()).toBe(true)
@@ -428,7 +569,85 @@ describe('Persisted automatic delivery', () => {
 		} finally {
 			await rm(directory, { recursive: true, force: true })
 		}
-	}, 30_000)
+	}
+
+	it(
+		'recovers an unreported commit across host restarts, repairs on the same branch and reaches the merge gate',
+		() => finishCommittedDeliveryAfterRestart('failed implementation'),
+		30_000,
+	)
+
+	it(
+		'publishes a continued outline once across host restarts without requesting approval again',
+		() => finishCommittedDeliveryAfterRestart('continued outline'),
+		30_000,
+	)
+
+	it('alerts once instead of publishing an unverifiable continued outline after a restart', async () => {
+		const f = await fixture('pr-only', uuidv7())
+		const outline = await continueOutline(f)
+		await outline.finish()
+		const auth = createMockDaemonAuth({ organizationId, userId: 'owner', hostId: f.source.host_id! })
+		const context = createMockDaemonContext({
+			auth,
+			services: { db, dbReadReplica: db, effectRuntime: createRuntimeWithTestPostgresLayer(db) },
+		})
+		const claim = () => call(claimDeliveryProcedure, {}, { context }).then(({ action }) => action)
+		const abandoned = (await claim())!
+		expect(abandoned.kind).toBe('recover')
+		const state = await f.state()
+		await db
+			.update(tasks)
+			.set({
+				automatic_delivery: { ...state, lease: { ...state.lease!, expiresAt: 0 } },
+			})
+			.where(eq(tasks.id, f.taskId))
+		const restarted = (await claim())!
+		expect(restarted.kind).toBe('recover')
+		expect(restarted.leaseId).not.toBe(abandoned.leaseId)
+		const failure = 'The assigned checkout contains uncommitted changes.'
+		const complete = (leaseId: string) =>
+			call(
+				completeDeliveryProcedure,
+				{
+					taskId: f.taskId,
+					leaseId,
+					heads: [],
+					error: failure,
+				},
+				{ context },
+			)
+		expect(await complete(abandoned.leaseId)).toEqual({ accepted: false })
+		expect(await complete(restarted.leaseId)).toEqual({ accepted: true })
+		expect(await complete(restarted.leaseId)).toEqual({ accepted: false })
+		await claim()
+		await claim()
+		const delivery = await f.state()
+		expect(delivery).toMatchObject({
+			phase: 'attention',
+			attention: expect.stringContaining(failure),
+			blockerAlert: { origin: { status: 'delivered' } },
+		})
+		const events = await db.select().from(conversationEvents).where(eq(conversationEvents.session_id, f.source.id))
+		expect(
+			events.filter((event) => event.event_type === 'system' && event.content?.includes('delivery_blocker')),
+		).toHaveLength(1)
+		const history = await db.select().from(sessions).where(eq(sessions.task_id, f.taskId))
+		expect(history.some(({ title }) => title?.startsWith('delivery pr:'))).toBe(false)
+		expect(await db.select().from(approvals).where(eq(approvals.task_id, f.taskId))).toEqual([])
+	})
+
+	it('does not reuse an old Describe PR extraction from an outline', async () => {
+		const f = await fixture('pr-only', uuidv7())
+		const outline = await continueOutline(f)
+		await outline.finish(false)
+		const context = createMockDaemonContext({
+			auth: createMockDaemonAuth({ organizationId, userId: 'owner', hostId: f.source.host_id! }),
+			services: { db, dbReadReplica: db, effectRuntime: createRuntimeWithTestPostgresLayer(db) },
+		})
+		expect(await call(claimDeliveryProcedure, {}, { context })).toMatchObject({ action: null })
+		expect(await f.state()).toBeNull()
+	})
 
 	it('retries capacity in the approved publication session and delivers the reviewed commit', async () => {
 		const directory = await mkdtemp(join(tmpdir(), 'delivery-capacity-'))
