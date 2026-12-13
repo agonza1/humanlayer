@@ -17,6 +17,14 @@ import { latestDeliveryMessage, saveDelivery, type DeliveryTransaction } from '.
 import { hasLabel, readTaskReconciliation } from './implementation-reconciliation'
 import { activeTaskAttention } from './task-attention'
 
+function hasSavedDescribePrFooter(content: string | null) {
+	const blocks = content?.trimEnd().replaceAll('\r\n', '\n').split('\n\n') ?? []
+	const outlineLink = /^You can view the structure outline here: \[[^\]\n]+\]\([^\n]+\)$/
+	const last = blocks.at(-1)
+	const command = last && outlineLink.test(last) && blocks.at(-2) === '---' ? blocks.at(-3) : last
+	return command === '```\n/rpi:describe-pr\n```' || command === '```text\n/rpi:describe-pr\n```'
+}
+
 async function ownerOutlineHandoff(
 	tx: DeliveryTransaction,
 	source: typeof sessions.$inferSelect,
@@ -32,7 +40,7 @@ async function ownerOutlineHandoff(
 	const step = latest.nextStep?.extraction
 	const describePr = step
 		? step.type === 'next_step_found' && step.nextStepType === 'describe-pr'
-		: latest.content?.trimEnd().endsWith('\n```\n/rpi:describe-pr\n```')
+		: hasSavedDescribePrFooter(latest.content)
 	if (!describePr) return
 
 	// The session-level extraction can outlive a later turn. Require a current

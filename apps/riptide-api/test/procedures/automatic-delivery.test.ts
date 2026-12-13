@@ -317,7 +317,14 @@ describe('Persisted automatic delivery', () => {
 			},
 		}
 		const finish = async (handoff = true, saveExtraction = true) => {
-			// Simulate the worker's final message and structured next-step extraction.
+			// Replay the full stock outline completion, including its linked artifact.
+			const stockCompletion = await readFile(
+				resolve(
+					import.meta.dirname,
+					'../../../riptide-rpi-claude-plugin/skills/implement-outline/references/implement_outline_final_answer.md',
+				),
+				'utf8',
+			)
 			await db.insert(conversationEvents).values({
 				organization_id: organizationId,
 				task_id: f.taskId,
@@ -325,9 +332,7 @@ describe('Persisted automatic delivery', () => {
 				resource_owner_user_id: owner,
 				event_type: 'message',
 				role: 'assistant',
-				content: handoff
-					? 'Implementation is committed.\n\n### Next steps\n\n```\n/rpi:describe-pr\n```'
-					: 'More research is required.',
+				content: handoff ? stockCompletion : 'More research is required.',
 				next_step_suggestion: handoff && saveExtraction ? parsed : null,
 				created_at: BigInt(Date.now() + 100),
 			})
