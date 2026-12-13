@@ -166,3 +166,15 @@ For another repository, reuse its HumanLayer project, verify worker clone/push/P
 On macOS, process inspection uses the installed Command Line Tools or Xcode Python directly, avoiding the `/usr/bin/python3` launcher’s `xcrun` cache writes inside a sandbox. Other installations can set `HUMANLAYER_PROCESS_INSPECTOR_PYTHON` to an absolute non-launcher Python path. Process-metadata access must still be authorized by the installed sandbox; this setting does not change its permissions.
 
 A confirmed macOS inspector timeout gets one retry with a five-second deadline. Permission failures are not retried; persistent failures retain subprocess code, signal and diagnostic text, and no command starts without a successful ownership inspection.
+
+## Local storage limits
+
+Set `HUMANLAYER_STORAGE_ROOT` in the daemon environment to an existing absolute, private scratch directory on the same volume as the worktrees. Leave it unset to disable admission control. The daemon checks available space before each managed workspace setup stage and each new CodeLayer verification command. Existing validated task worktrees remain reusable on retry. Matching verification evidence can still be read under pressure.
+
+- At 140 GB free or above, normal limits apply. From 100 to 140 GB the host is on watch.
+- From 60 to 100 GB, one setup stage or verification at a time can run per daemon. Compiler concurrency drops to one for new checks. Optionally point `HUMANLAYER_STORAGE_STATUS` at Sentinel's local retention status JSON. A forecast of less than 24 hours until full, observed within the past two hours, also activates this limit.
+- Below 60 GB, including emergency conditions below 30 GB, or if the volume cannot be measured, setup waits and checks again every minute. Archiving cancels the wait. A deferred verification returns its reason to the agent. No command runs, and it cannot count as a pass. Retry when space is available. Ordinary commands and running processes remain available for recovery.
+
+Each verification gets its own temporary directory. The daemon removes empty directories on exit. Nonempty successful results get a private completion marker for Sentinel to check against age, process and ownership safeguards. Failed, interrupted or abandoned output follows normal scratch retention. Save deliverables outside scratch.
+
+Optionally set `HUMANLAYER_STORAGE_HANDOFF` to a separate existing private directory for archive review records. The owning host records the task, directory, repository and reviewed merged heads after automatic delivery reaches archived status. A record is only a review hint. Recheck current task state, local changes, live references and exact publication before removing anything. The daemon never removes a worktree. Unset the variables to disable these features on the next daemon launch.

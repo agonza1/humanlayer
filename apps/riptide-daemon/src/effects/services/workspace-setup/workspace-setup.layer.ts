@@ -13,6 +13,7 @@ import {
 	parseWorkspaceSpecForSetup,
 } from '@/effects/workspace-setup/parse-workspace-setup'
 import { Sentry } from '@/instrument'
+import { recordArchivedWorktrees } from '@/lib/storage-lifecycle'
 import { convergeWorkspace } from '@/lib/workspace/converge'
 import {
 	summarizeWorkspaceSetupProgressForDisplay,
@@ -143,7 +144,17 @@ export const WorkspaceSetupLive = Layer.effect(
 				})
 			yield* collections.taskChanges.pipe(
 				Stream.filter((change) => change.value.archived),
-				Stream.runForEach((change) => cancelTaskSetups(change.value.id)),
+				Stream.runForEach((change) =>
+					Effect.gen(function* () {
+						yield* cancelTaskSetups(change.value.id)
+						if (change.type === 'delete') return
+						const hostId = collections.hostId
+						if (!hostId) return
+						yield* Effect.tryPromise(() =>
+							recordArchivedWorktrees(change.value.id, change.value.automatic_delivery, hostId),
+						).pipe(Effect.catch(() => Effect.logWarning('Could not record archived worktrees for review')))
+					}),
+				),
 				Effect.forkScoped,
 			)
 

@@ -5,6 +5,9 @@ import { promisify } from 'node:util'
 
 import z from 'zod/v4'
 
+import { verificationScratch } from '@/lib/storage-lifecycle'
+import { tryStorage } from '@/lib/storage-pressure'
+
 import { runOwnedCommand } from './owned-process'
 
 const exec = promisify(execFile)
@@ -144,13 +147,41 @@ export async function executeVerification(input: {
 			exitCode: -1,
 			completedAt: new Date().toISOString(),
 		}
-		await writeFile(path, JSON.stringify([...records, pending], null, 2))
-		const result = await runOwnedCommand(input.command, {
-			cwd,
-			env: input.env,
-			timeout: input.timeout,
-			signal: input.signal,
-		})
+		const storageRoot = process.env.HUMANLAYER_STORAGE_ROOT
+		const permit = storageRoot ? tryStorage(storageRoot) : undefined
+		if (permit?.blocked) {
+			return `Verification deferred (${permit.blocked}). No command ran. Wait for storage capacity before retrying. Do not use ordinary execution to bypass this check.`
+		}
+		let result: Awaited<ReturnType<typeof runOwnedCommand>> | undefined
+		let scratch: Awaited<ReturnType<typeof verificationScratch>> | undefined
+		let warning = ''
+		try {
+			if (storageRoot) scratch = await verificationScratch(storageRoot, input.task)
+			const env = { ...input.env }
+			if (scratch)
+				Object.assign(env, { TMPDIR: scratch.directory, TMP: scratch.directory, TEMP: scratch.directory })
+			if (permit?.constrained)
+				Object.assign(env, {
+					HUMANLAYER_VERIFICATION_CONCURRENCY: '1',
+					CARGO_BUILD_JOBS: '1',
+					RAYON_NUM_THREADS: '1',
+					GOMAXPROCS: '1',
+					CMAKE_BUILD_PARALLEL_LEVEL: '1',
+				})
+			await writeFile(path, JSON.stringify([...records, pending], null, 2))
+			result = await runOwnedCommand(input.command, { cwd, env, timeout: input.timeout, signal: input.signal })
+		} finally {
+			permit?.release()
+			if (scratch) {
+				try {
+					await scratch.finish(
+						result?.exitCode === 0 && !result.aborted && !result.timedOut && !input.signal.aborted,
+					)
+				} catch {
+					warning = '\nCould not confirm scratch cleanup. Review the retained verification directory.'
+				}
+			}
+		}
 		const unchanged =
 			revision === (await git(cwd, ['rev-parse', 'HEAD'])) &&
 			!(await git(cwd, ['status', '--porcelain', '--untracked-files=all']))
@@ -168,6 +199,6 @@ export async function executeVerification(input: {
 			completedAt: new Date().toISOString(),
 		}
 		await writeFile(path, JSON.stringify([...records, evidence], null, 2))
-		return `Exit code: ${result.exitCode}\n${result.stdout}\nSTDERR: ${result.stderr}\nVerification evidence: ${JSON.stringify(evidence)}`
+		return `Exit code: ${result.exitCode}\n${result.stdout}\nSTDERR: ${result.stderr}\nVerification evidence: ${JSON.stringify(evidence)}${warning}`
 	})
 }

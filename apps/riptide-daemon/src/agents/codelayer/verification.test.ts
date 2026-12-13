@@ -7,6 +7,8 @@ import { promisify } from 'node:util'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import * as storage from '@/lib/storage-pressure'
+
 import { runOwnedCommand } from './owned-process'
 import { executeVerification, serialVerification, verificationHandoff } from './verification'
 
@@ -57,6 +59,8 @@ beforeEach(async () => {
 	await git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'fixture')
 })
 afterEach(async () => {
+	vi.unstubAllEnvs()
+	vi.restoreAllMocks()
 	await rm(cwd, { recursive: true, force: true })
 })
 
@@ -225,5 +229,32 @@ describe('verification lane', () => {
 		await cancelled
 		expect(executed).toBe(false)
 		await serialVerification('same', new AbortController().signal, async () => {})
+	})
+})
+
+describe('storage-aware verification', () => {
+	it('reuses exact evidence before admission and defers new work when capacity is unknown', async () => {
+		await check()
+		vi.stubEnv('HUMANLAYER_STORAGE_ROOT', join(cwd, 'missing'))
+		vi.mocked(runOwnedCommand).mockClear()
+		expect(await check({ allowReuse: true })).toContain('Reused successful')
+		const evidence = await verificationHandoff(cwd, 'task')
+		expect(await check()).toContain('Verification deferred (unavailable)')
+		expect(await verificationHandoff(cwd, 'task')).toBe(evidence)
+		expect(await check({ allowReuse: true })).toContain('Reused successful')
+		expect(runOwnedCommand).not.toHaveBeenCalled()
+	})
+	it('isolates scratch and releases capacity after a spawn error', async () => {
+		const root = join(cwd, '.git')
+		vi.stubEnv('HUMANLAYER_STORAGE_ROOT', root)
+		const release = vi.fn()
+		vi.spyOn(storage, 'tryStorage').mockReturnValue({ constrained: true, release })
+		vi.mocked(runOwnedCommand).mockRejectedValueOnce(new Error('spawn error'))
+		await expect(check()).rejects.toThrow('spawn error')
+		const env = vi.mocked(runOwnedCommand).mock.lastCall?.[1].env
+		expect(env?.TMPDIR).toContain('humanlayer-verify-')
+		expect(env?.CARGO_BUILD_JOBS).toBe('1')
+		expect(release).toHaveBeenCalledOnce()
+		await expect(realpath(env!.TMPDIR!)).rejects.toMatchObject({ code: 'ENOENT' })
 	})
 })
