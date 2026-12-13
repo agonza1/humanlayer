@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 
 import { approvals } from '@humanlayer/db/tables/approvals'
-import { conversationEvents } from '@humanlayer/db/tables/conversation-events'
+import { conversationEvents, conversationEventSelectSchema } from '@humanlayer/db/tables/conversation-events'
 import { onlineHosts } from '@humanlayer/db/tables/online-hosts'
 import { queuedMessages } from '@humanlayer/db/tables/queued-messages'
 import { sessionRepositories } from '@humanlayer/db/tables/session-repositories'
@@ -53,6 +53,32 @@ export async function lockDeliveryTask(tx: Tx, taskId: string, organizationId: s
 		.where(and(eq(tasks.id, taskId), eq(tasks.organization_id, organizationId)))
 		.for('no key update')
 	return task
+}
+
+export async function latestDeliveryMessage(tx: Tx, organizationId: string, sessionId: string) {
+	const [message] = await tx
+		.select({
+			id: conversationEvents.id,
+			role: conversationEvents.role,
+			content: conversationEvents.content,
+			nextStep: conversationEvents.next_step_suggestion,
+		})
+		.from(conversationEvents)
+		.where(
+			and(
+				eq(conversationEvents.organization_id, organizationId),
+				eq(conversationEvents.session_id, sessionId),
+				eq(conversationEvents.event_type, 'message'),
+				inArray(conversationEvents.role, ['user', 'assistant']),
+			),
+		)
+		.orderBy(desc(conversationEvents.created_at), desc(conversationEvents.id))
+		.limit(1)
+	if (!message) return
+	return {
+		...message,
+		nextStep: conversationEventSelectSchema.shape.next_step_suggestion.safeParse(message.nextStep).data,
+	}
 }
 
 export async function deliveryContext(tx: Tx, task: Task, delivery: AutomaticDelivery) {
@@ -215,9 +241,11 @@ async function launchDeliverySession(
 	const targets = JSON.stringify(delivery.heads.length ? delivery.heads : delivery.targets)
 	let prompt: string
 	if (kind === 'pr') {
+		const publicationAuthorization =
+			'The task owner has already authorized publishing the specified task branches and opening or updating their PRs against the specified bases. Reuse that authorization without asking again for those actions. Keep any separate required human checkpoints.'
 		prompt = delivery.recoveredCommits
-			? `Implementation stopped after leaving these verified commits: ${JSON.stringify(delivery.recoveredCommits)}. Verify each clean checkout, local SHA, branch, and PR identity again. Fast-forward the existing remote branch to its verified SHA if needed, or push that same task branch if it has never been published. Use the stock rpi:describe-pr skill to reuse the existing PR or open one if absent for the specified branch and base. Do not create, amend or rewrite commits, create a different task branch, or force-push. Stop and report drift or ambiguity. ${safety}`
-			: `Use the stock rpi:describe-pr skill to commit/push implementation and open or update the task PRs for ${targets}. ${safety}`
+			? `Implementation stopped after leaving these verified commits: ${JSON.stringify(delivery.recoveredCommits)}. Verify each clean checkout, local SHA, branch, and PR identity again. Fast-forward the existing remote branch to its verified SHA if needed, or push that same task branch if it has never been published. Use the stock rpi:describe-pr skill to reuse the existing PR or open one if absent for the specified branch and base. Do not create, amend or rewrite commits, create a different task branch, or force-push. Stop and report drift or ambiguity. ${publicationAuthorization} ${safety}`
+			: `Use the stock rpi:describe-pr skill to commit/push implementation and open or update the task PRs for ${targets}. ${publicationAuthorization} ${safety}`
 	} else if (kind === 'repair')
 		prompt = `Repair the verified PR-related P0/P1/P2 findings in this independent review: ${JSON.stringify(delivery.reviews.at(-1))}. First verify each PR is still open at its reviewed head; if it is already merged or changed independently, stop and report a follow-up instead of editing it. Run affected checks, self-review, commit and push to the existing branches. Resolve GitHub conversations only when the finding is verified fixed; retain evidence for disputed or unrelated findings. Do not claim an independent review of your own repairs. ${safety}`
 	else if (useSolDiagnosis) prompt = attentionDiagnosisPrompt(delivery, source, previous)
@@ -642,7 +670,9 @@ export async function claimTaskDelivery(
 		(!supportsGithubCheckRetry || activeTaskAttention(task))
 	)
 		return null
-	const recoverCommit = delivery.mode !== 'archive-only' && source.status === 'failed'
+	const recoverCommit =
+		delivery.mode !== 'archive-only' &&
+		(source.status === 'failed' || (delivery.outlineHandoffEventId && source.status === 'ready_for_input'))
 	if (
 		delivery.phase === 'implementation' &&
 		!recoverCommit &&
@@ -818,6 +848,20 @@ export async function claimTaskDelivery(
 			return null
 		}
 		if (!recoverCommit && source.status !== 'ready_for_input') return null
+		if (delivery.outlineHandoffEventId) {
+			if (activeTaskAttention(task)) return null
+			const latest = await latestDeliveryMessage(tx, task.organization_id, source.id)
+			if (latest?.id !== delivery.outlineHandoffEventId) {
+				await deliveryAttention(
+					tx,
+					task,
+					delivery,
+					'The outline handoff changed before publication. Check the latest task turn.',
+					context.history,
+				)
+				return null
+			}
+		}
 		delivery.workRevision = context.revision
 		if (!recoverCommit && delivery.mode !== 'archive-only') {
 			await queueDescribePR(tx, task, delivery, source)
@@ -1077,8 +1121,9 @@ export async function completeTaskDelivery(
 	delivery.lease = null
 	if (!source) return false
 	if (lease.kind === 'recover') {
+		if (delivery.outlineHandoffEventId && activeTaskAttention(task)) return false
 		if (
-			source.status !== 'failed' ||
+			(source.status !== 'failed' && !(delivery.outlineHandoffEventId && source.status === 'ready_for_input')) ||
 			!recoveredCommits ||
 			recoveredCommits.length !== delivery.targets.length ||
 			!delivery.targets.every((target) => recoveredCommits.some((commit) => sameTarget(target, commit)))

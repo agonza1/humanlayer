@@ -1,3 +1,4 @@
+import { conversationEvents } from '@humanlayer/db/tables/conversation-events'
 import { sessions } from '@humanlayer/db/tables/sessions'
 import { tasks } from '@humanlayer/db/tables/tasks'
 import {
@@ -10,10 +11,57 @@ import {
 	type AutomaticDelivery,
 	type DeliveryTarget,
 } from '@humanlayer/schemas/zod/automatic-delivery'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, isNotNull } from 'drizzle-orm'
 
-import { saveDelivery, type DeliveryTransaction } from './automatic-delivery'
-import { readTaskReconciliation } from './implementation-reconciliation'
+import { latestDeliveryMessage, saveDelivery, type DeliveryTransaction } from './automatic-delivery'
+import { hasLabel, readTaskReconciliation } from './implementation-reconciliation'
+import { activeTaskAttention } from './task-attention'
+
+function hasSavedDescribePrFooter(content: string | null) {
+	const blocks = content?.trimEnd().replaceAll('\r\n', '\n').split('\n\n') ?? []
+	const outlineLink = /^You can view the structure outline here: \[[^\]\n]+\]\([^\n]+\)$/
+	const last = blocks.at(-1)
+	const command = last && outlineLink.test(last) && blocks.at(-2) === '---' ? blocks.at(-3) : last
+	return command === '```\n/rpi:describe-pr\n```' || command === '```text\n/rpi:describe-pr\n```'
+}
+
+async function ownerOutlineHandoff(
+	tx: DeliveryTransaction,
+	source: typeof sessions.$inferSelect,
+	organizationId: string,
+	owner: string,
+) {
+	if (source.status !== 'ready_for_input' || !hasLabel(source, 'rpi:structure')) return
+
+	const latest = await latestDeliveryMessage(tx, organizationId, source.id)
+	if (latest?.role !== 'assistant') return
+
+	// The worker message is durable before the asynchronous next-step extractor runs.
+	const step = latest.nextStep?.extraction
+	const describePr = step
+		? step.type === 'next_step_found' && step.nextStepType === 'describe-pr'
+		: hasSavedDescribePrFooter(latest.content)
+	if (!describePr) return
+
+	// The session-level extraction can outlive a later turn. Require a current
+	// completion message and an attributed continuation. CodeLayer may echo the
+	// prompt on resume without recording an author on that event.
+	const [continuation, kickoff] = await tx
+		.select({ userId: conversationEvents.user_id })
+		.from(conversationEvents)
+		.where(
+			and(
+				eq(conversationEvents.organization_id, organizationId),
+				eq(conversationEvents.session_id, source.id),
+				eq(conversationEvents.event_type, 'message'),
+				eq(conversationEvents.role, 'user'),
+				isNotNull(conversationEvents.user_id),
+			),
+		)
+		.orderBy(desc(conversationEvents.created_at), desc(conversationEvents.id))
+		.limit(2)
+	return kickoff && continuation?.userId === owner ? latest.id : undefined
+}
 
 export async function enrollProjectDelivery(tx: DeliveryTransaction, task: typeof tasks.$inferSelect, hostId: string) {
 	if (
@@ -33,10 +81,8 @@ export async function enrollProjectDelivery(tx: DeliveryTransaction, task: typeo
 		.from(sessions)
 		.where(and(eq(sessions.task_id, task.id), eq(sessions.organization_id, task.organization_id)))
 		.orderBy(desc(sessions.created_at))
-	const source = history.find((session) => {
-		const labels = typeof session.labels === 'string' ? JSON.parse(session.labels) : session.labels
-		return Array.isArray(labels) && labels.some((label) => label.name === 'rpi:implementation')
-	})
+	const implementation = history.find((session) => hasLabel(session, 'rpi:implementation'))
+	const source = implementation ?? history.find((session) => !session.archived && session.status !== 'draft')
 	if (
 		!source ||
 		source.host_id !== hostId ||
@@ -45,6 +91,11 @@ export async function enrollProjectDelivery(tx: DeliveryTransaction, task: typeo
 		source.archived
 	)
 		return
+	const outlineHandoffEventId =
+		!implementation && !activeTaskAttention(task)
+			? await ownerOutlineHandoff(tx, source, task.organization_id, snapshot.authorizedBy)
+			: undefined
+	if (!implementation && !outlineHandoffEventId) return
 	const [row] = await tx
 		.select()
 		.from(workspaces)
@@ -114,7 +165,10 @@ export async function enrollProjectDelivery(tx: DeliveryTransaction, task: typeo
 		heads: [],
 		reviews: [],
 		attention: null,
-		alertRoutes: readTaskReconciliation(task).alertRoutes,
+		outlineHandoffEventId,
+		alertRoutes:
+			readTaskReconciliation(task).alertRoutes ??
+			(outlineHandoffEventId ? { origin: { kind: 'session', sessionId: source.id } } : undefined),
 		lease: null,
 	}
 	await saveDelivery(tx, task, delivery)
