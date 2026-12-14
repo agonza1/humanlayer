@@ -24,6 +24,8 @@ import type { SessionChangeMessage } from '@/collections/types'
 import { workspaceSetupStateAllowsSessionLaunch } from '@/lib/workspace/ledger'
 import logger from '@/logger'
 
+import { observeLocalManagedRouting } from './local-routing-shadow'
+
 /**
  * Select the executor for a launchable agent. Exhaustive by design: `Match.exhaustive` stops
  * type-checking the moment a value is added to LAUNCHABLE_CODING_AGENT_VALUES without a branch here,
@@ -101,8 +103,11 @@ export async function handleLaunchSession(
 	const session = change.value
 	if (!shouldLaunchSession(change)) return
 	if (services.automationTargetSessionId !== undefined && session.id !== services.automationTargetSessionId) return
+	const task =
+		session.task_id === null
+			? undefined
+			: services.collections.tasks.toArray.find((candidate) => candidate.id === session.task_id)
 	if (session.task_id !== null) {
-		const task = services.collections.tasks.toArray.find((candidate) => candidate.id === session.task_id)
 		if (task === undefined) return
 		if (workspaceLaunchGate === undefined && task.workspace_spec != null) return
 	}
@@ -172,6 +177,7 @@ export async function handleLaunchSession(
 		})
 		return
 	}
+	if (task && services.automationTargetSessionId === undefined) observeLocalManagedRouting(task, session)
 	const execute = executorForLaunchableAgent(launchableAgent.data, services.executors)
 
 	// Detect fork: if forked_from_session_id is set, read fork metadata from fork_data
