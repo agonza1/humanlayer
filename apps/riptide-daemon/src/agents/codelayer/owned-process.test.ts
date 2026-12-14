@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { describe, expect, it } from 'vitest'
 
 import { runOwnedCommand } from './owned-process'
-import { processTable } from './process-table'
+import { processTable, signalVerified } from './process-table'
 
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
 
@@ -17,6 +17,25 @@ async function running(pid: number) {
 }
 
 describe('owned Bash process cleanup', () => {
+	it('does not signal a reused PID and reaps an exact-match fixture', async () => {
+		const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 6000)'], { stdio: 'ignore' })
+		const exit = new Promise((resolve) => child.once('exit', resolve))
+		try {
+			const identity = (await processTable()).find(
+				(entry) => entry.pid === child.pid && entry.parent === process.pid,
+			)
+			if (!identity) throw new Error('Test child identity unavailable')
+			await signalVerified([{ ...identity, started: identity.started + '-stale' }], 'SIGKILL')
+			await delay(60)
+			expect(await running(identity.pid)).toBe(true)
+			await signalVerified([identity], 'SIGTERM')
+			await exit
+			expect(child.signalCode).toBe('SIGTERM')
+		} finally {
+			if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+			await exit
+		}
+	})
 	it.each(['timeout', 'abort'] as const)(
 		'cleans nested new process groups and SIGTERM-resistant children on %s, leaving a sentinel alive',
 		async (reason) => {
@@ -25,9 +44,9 @@ describe('owned Bash process cleanup', () => {
 			const record = `require('fs').appendFileSync(${JSON.stringify(journal)}, process.pid + '\\n');`
 			const sentinel = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
 			const sentinelExit = new Promise((resolve) => sentinel.once('exit', resolve))
-			const leaf = `${record} process.on("SIGTERM", () => {}); console.log(process.pid); setInterval(() => {}, 1000)`
-			const middle = `${record} require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(leaf)}], {detached:true, stdio:'inherit'}); console.log(process.pid); setInterval(() => {}, 1000)`
-			const root = `${record} require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(middle)}], {detached:true, stdio:'inherit'}); console.log(process.pid); setInterval(() => {}, 1000)`
+			const leaf = `${record} process.on("SIGTERM", () => {}); console.log(process.pid); setTimeout(() => process.exit(1), 8000)`
+			const middle = `${record} require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(leaf)}], {detached:true, stdio:'inherit'}); console.log(process.pid); setTimeout(() => process.exit(1), 8000)`
+			const root = `${record} require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(middle)}], {detached:true, stdio:'inherit'}); console.log(process.pid); setTimeout(() => process.exit(1), 8000)`
 			const controller = new AbortController()
 			const abort = reason === 'abort' ? setTimeout(() => controller.abort(), 900) : undefined
 			let pids: number[] = []
@@ -54,16 +73,14 @@ describe('owned Bash process cleanup', () => {
 					.split('\n')
 					.map(Number)
 					.filter((pid) => Number.isInteger(pid) && pid > 1)
-				for (const pid of pids) {
-					if (await running(pid)) {
-						try {
-							process.kill(pid, 'SIGKILL')
-						} catch {}
-					}
-				}
+				// These fixtures self-expire even if the executor fails. A PID journal
+				// alone cannot establish identity for sending a fallback signal.
+				const deadline = Date.now() + 9000
+				while (Date.now() < deadline && (await Promise.all(pids.map(running))).some(Boolean)) await delay(100)
 				sentinel.kill('SIGKILL')
 				await sentinelExit
 				await rm(directory, { recursive: true, force: true })
+				expect((await Promise.all(pids.map(running))).some(Boolean)).toBe(false)
 			}
 		},
 	)

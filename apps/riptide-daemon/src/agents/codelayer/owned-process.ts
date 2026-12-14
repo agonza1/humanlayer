@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { coalesceSamples, processTable, type Identity } from './process-table'
+import { coalesceSamples, processTable, signalVerified, type Identity } from './process-table'
 
 export interface CommandResult {
 	stdout: string
@@ -42,8 +42,8 @@ export async function runOwnedCommand(
 	let root: Identity | undefined
 	async function discover() {
 		const table = await processTable()
-		if (!root) {
-			root = table.find((entry) => entry.pid === child.pid)
+		if (!root && child.exitCode === null && child.signalCode === null) {
+			root = table.find((entry) => entry.pid === child.pid && entry.parent === process.pid)
 			if (root) owned.set(root.pid, root)
 		}
 		let added = true
@@ -52,6 +52,8 @@ export async function runOwnedCommand(
 			for (const entry of table) {
 				const parent = owned.get(entry.parent)
 				if (
+					entry.pid > 1 &&
+					entry.pid !== process.pid &&
 					!owned.has(entry.pid) &&
 					parent &&
 					table.some((p) => p.pid === parent.pid && p.started === parent.started)
@@ -68,48 +70,49 @@ export async function runOwnedCommand(
 	let aborted = false
 	let cleanup: Promise<void> | undefined
 	let cleanupError: unknown
-	const signalPid = (pid: number, signal: NodeJS.Signals) => {
-		try {
-			process.kill(pid, signal)
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
-		}
-	}
 	const terminate = (reason: 'timeout' | 'abort') => {
 		if (cleanup) return
 		timedOut = reason === 'timeout'
 		aborted = reason === 'abort'
 		clearInterval(poll)
 		cleanup = (async () => {
-			// Freeze every discovered owner before taking the final ancestry snapshot.
-			// Keep identities after reparenting and never signal a reused PID.
-			let live = await sample()
-			const frozen = new Set<number>()
-			const freezeDeadline = Date.now() + 2_000
-			while (live.some((entry) => !frozen.has(entry.pid))) {
-				for (const entry of live) {
-					signalPid(entry.pid, 'SIGSTOP')
-					frozen.add(entry.pid)
+			// Never suspend the tree. A failed inspection, a missed deadline or a daemon
+			// crash must not strand a stopped compiler. Revalidate every identity in
+			// the OS helper, including known descendants whose parent has since exited.
+			const refresh = async () => {
+				try {
+					return (await sample()).filter((entry) => !entry.state.startsWith('Z'))
+				} catch (error) {
+					cleanupError ??= error
+					return undefined
 				}
-				live = await discover()
-				if (Date.now() > freezeDeadline) throw new Error('Owned process tree did not quiesce')
 			}
-			for (const entry of live.toReversed()) {
-				signalPid(entry.pid, 'SIGTERM')
-				signalPid(entry.pid, 'SIGCONT')
+			const send = async (signal: 'SIGTERM' | 'SIGKILL') => {
+				try {
+					await signalVerified(Array.from(owned.values()).reverse(), signal)
+				} catch (error) {
+					cleanupError ??= error
+				}
 			}
+			await refresh()
+			await send('SIGTERM')
 			await delay(300)
-			for (const entry of (await discover()).toReversed()) signalPid(entry.pid, 'SIGKILL')
-			await exited
-			const reapDeadline = Date.now() + 1_000
-			while ((await discover()).some((entry) => !entry.state.startsWith('Z'))) {
-				if (Date.now() > reapDeadline) throw new Error('Owned processes survived forceful cleanup')
-				await delay(25)
-			}
+			const deadline = Date.now() + 2_000
+			do {
+				const live = await refresh()
+				if (live?.length === 0 && (child.exitCode !== null || child.signalCode !== null)) return
+				await send('SIGKILL')
+				// The direct child handle remains available when inspection fails
+				// before we ever receive a verified ancestry snapshot.
+				if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+				await delay(50)
+			} while (Date.now() < deadline)
+			const remaining = await refresh()
+			if (remaining?.length !== 0 || (child.exitCode === null && child.signalCode === null))
+				throw new Error('Could not verify owned process cleanup', { cause: cleanupError })
 		})().catch((error) => {
 			cleanupError = error
-			// This handle owns the direct child even when process-table inspection fails.
-			child.kill('SIGKILL')
+			if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
 		})
 	}
 	const poll = setInterval(() => {
