@@ -43,7 +43,12 @@ const HOST_HEARTBEAT_LIMIT_MS = 120_000
 const INSPECTION_LEASE_MS = 120_000
 const MAX_INSPECTIONS = 2
 const PR_OBSERVATION_INTERVAL_MS = 60_000
-export const CHECKOUT_OBSERVATION_BLOCKERS = ['checkout-changed', 'head-mismatch'] as const
+export const PR_OBSERVATION_BLOCKERS = [
+	'checkout-changed',
+	'head-mismatch',
+	'pr-not-ready',
+	'verification-failed',
+] as const
 const STOCK_HANDOFF_LIMIT_MS = 30 * 60_000
 const STOPPED = new Set(['draft', 'ready_for_input', 'failed', 'interrupted', 'lost'])
 const ACTIVE_DELIVERY = new Set(['implementation', 'pr', 'inspect', 'review', 'repair', 'merge', 'archive'])
@@ -110,7 +115,10 @@ async function setDecision(
 	task: Task,
 	current: ImplementationReconciliation,
 	decision: Decision,
-	options?: Pick<ImplementationReconciliation, 'revision' | 'heads' | 'lease' | 'inspectionAttempts' | 'wakeAt'>,
+	options?: Pick<
+		ImplementationReconciliation,
+		'revision' | 'heads' | 'lease' | 'inspectionAttempts' | 'wakeAt' | 'verificationQueuedAt' | 'claimLatencyMs'
+	>,
 ) {
 	const sameBlocker =
 		current.decision?.status === 'blocked' &&
@@ -121,6 +129,11 @@ async function setDecision(
 		version: 1,
 		decision,
 		alertRoutes: current.alertRoutes,
+		verificationQueuedAt:
+			options?.revision === current.revision && options?.revision !== undefined
+				? current.verificationQueuedAt
+				: undefined,
+		claimLatencyMs: current.claimLatencyMs,
 		blockerAlert: sameBlocker ? current.blockerAlert : undefined,
 		...options,
 	})
@@ -510,7 +523,7 @@ export async function reconcileImplementation(
 		// independently so a newer, clean publication can be queued for human review.
 		if (
 			options.hostId !== source.host_id ||
-			!CHECKOUT_OBSERVATION_BLOCKERS.some((reason) => reason === blockedDecision.reason) ||
+			!PR_OBSERVATION_BLOCKERS.some((reason) => reason === blockedDecision.reason) ||
 			(current.observeAfter ?? 0) > now ||
 			(current.lease && current.lease.expiresAt > now)
 		)
@@ -540,8 +553,18 @@ export async function reconcileImplementation(
 	}
 	const decision = { status: 'verifying', deadlineAt, hostId: source.host_id } as const
 	const wakeAt = Math.min(expiresAt, deadlineAt)
+	const verificationQueuedAt = !matching
+		? now
+		: (current.verificationQueuedAt ??
+			(unclaimedDeadline !== undefined ? Math.max(0, unclaimedDeadline - INSPECTION_LEASE_MS) : undefined))
 	if (options.hostId !== source.host_id || lease) {
-		await setDecision(tx, task, current, decision, { revision, lease, inspectionAttempts, wakeAt })
+		await setDecision(tx, task, current, decision, {
+			revision,
+			lease,
+			inspectionAttempts,
+			wakeAt,
+			verificationQueuedAt,
+		})
 		return null
 	}
 
@@ -550,6 +573,9 @@ export async function reconcileImplementation(
 		revision,
 		lease: claim,
 		inspectionAttempts: inspectionAttempts + 1,
+		verificationQueuedAt,
+		claimLatencyMs:
+			verificationQueuedAt === undefined ? current.claimLatencyMs : Math.max(0, now - verificationQueuedAt),
 		wakeAt,
 	})
 	return { taskId: task.id, leaseId: claim.id, kind: 'inspect', targets, heads: [] }
@@ -594,6 +620,7 @@ export async function completeImplementationInspection(
 		return false
 	}
 	const revision = current.revision
+	const inspectionAttempts = current.inspectionAttempts
 	if (current.lease.expiresAt <= (input.now ?? Date.now())) return false
 
 	const verifiedTargets =
@@ -607,17 +634,18 @@ export async function completeImplementationInspection(
 	}
 	if (input.error || !verifiedTargets) {
 		const issue = input.inspectionIssue && ISSUE_BLOCKERS[input.inspectionIssue]
-		await setDecision(tx, task, current, block(issue ?? 'verification-failed'), { revision })
+		await setDecision(tx, task, current, block(issue ?? 'verification-failed'), { revision, inspectionAttempts })
 		return true
 	}
 	if (draft) {
-		await setDecision(tx, task, current, block('pr-not-ready'), { revision })
+		await setDecision(tx, task, current, block('pr-not-ready'), { revision, inspectionAttempts })
 		return true
 	}
 	const review = decodeDelivery(task.automatic_delivery)?.reviews.at(-1)
 	const reviewed = review && sameDeliveryHeads(review.heads, input.heads) && deliveryReviewVerdict(review) === 'clean'
 	await setDecision(tx, task, current, reviewed ? { status: 'review' } : block('review-required', 'in-review'), {
 		revision,
+		inspectionAttempts,
 		heads: input.heads,
 	})
 	return true

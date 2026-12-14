@@ -2,12 +2,14 @@ import {
 	BOARD_COLUMNS,
 	type BoardAttention,
 	type BoardDelivery,
+	type BoardDeliveryMetrics,
 	type BoardStatus,
 	describeBoardTask,
 } from '@humanlayer/schemas/task-board'
 import { BoardCardAttention } from '@humanlayer/ui/components/board-card-attention'
 import {
 	boardDeliveryLabel,
+	boardDeliveryMetricsLabel,
 	boardIdleBackground,
 	boardStatusLabel,
 	formatBoardUpdateTime,
@@ -32,6 +34,7 @@ type BoardRow = {
 	row: TaskRow
 	status: BoardStatus
 	delivery: BoardDelivery | null
+	deliveryMetrics?: BoardDeliveryMetrics
 	attention: BoardAttention[]
 	lastUpdatedAtMs: number | null
 }
@@ -50,7 +53,7 @@ export function BoardPage() {
 	const byId = new Map(columns.map((column) => [column.id, column]))
 	let attentionCount = 0
 	for (const row of rows) {
-		const { columnId, status, lastUpdatedAtMs, delivery, attention } = describeBoardTask(
+		const { columnId, status, lastUpdatedAtMs, delivery, deliveryMetrics, attention } = describeBoardTask(
 			row.task,
 			row.sessions,
 			hosts,
@@ -58,7 +61,7 @@ export function BoardPage() {
 		)
 		if (attention.length > 0) attentionCount++
 		if (!attentionOnly || attention.length > 0) {
-			byId.get(columnId)?.rows.push({ row, status, lastUpdatedAtMs, delivery, attention })
+			byId.get(columnId)?.rows.push({ row, status, lastUpdatedAtMs, delivery, deliveryMetrics, attention })
 		}
 	}
 	return (
@@ -107,12 +110,21 @@ export function BoardPage() {
 	)
 }
 
-function BoardCard({ row, status, lastUpdatedAtMs, delivery, attention, nowMs }: BoardRow & { nowMs: number }) {
+function BoardCard({
+	row,
+	status,
+	lastUpdatedAtMs,
+	delivery,
+	deliveryMetrics,
+	attention,
+	nowMs,
+}: BoardRow & { nowMs: number }) {
 	const unread = useTaskUnread(row.sessions)
 	const setupFailed = status === 'waiting_for_workspace' && row.workspaceSetupFailed
 	const updated = lastUpdatedAtMs === null ? null : formatBoardUpdateTime(lastUpdatedAtMs, nowMs)
 	const { closeSidebarOnNarrow } = useUi()
 	const primary = attention[0]
+	const metrics = boardDeliveryMetricsLabel(deliveryMetrics)
 	const visibleDelivery = delivery?.status === 'blocked' && primary?.kind !== 'blocked' ? null : delivery
 	return (
 		<Link
@@ -144,6 +156,7 @@ function BoardCard({ row, status, lastUpdatedAtMs, delivery, attention, nowMs }:
 					</time>
 				)}
 			</span>
+			{metrics && <span className="muted">{metrics}</span>}
 			<BoardCardAttention item={primary} delivery={delivery} nowMs={nowMs} />
 		</Link>
 	)

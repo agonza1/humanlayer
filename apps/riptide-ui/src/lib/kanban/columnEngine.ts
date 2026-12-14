@@ -80,8 +80,16 @@ export function buildKanbanColumns(input: BuildKanbanColumnsInput): KanbanColumn
 	}
 
 	for (const task of input.tasks) {
-		const { columnId, workflowLabel, stageActivityMs, status, lastUpdatedAtMs, delivery, attention } =
-			describeBoardTask(task, task.sessions, input.hosts, input.nowMs)
+		const {
+			columnId,
+			workflowLabel,
+			stageActivityMs,
+			status,
+			lastUpdatedAtMs,
+			delivery,
+			deliveryMetrics,
+			attention,
+		} = describeBoardTask(task, task.sessions, input.hosts, input.nowMs)
 		const owner = input.resolveOwner(task.resource_owner_user_id)
 		const owners = getTaskOwnerIds(task).map((userId) => ({ id: userId, ...input.resolveOwner(userId) }))
 
@@ -105,6 +113,7 @@ export function buildKanbanColumns(input: BuildKanbanColumnsInput): KanbanColumn
 				workflowLabel,
 				status,
 				delivery,
+				deliveryMetrics,
 				attention,
 				isUnread,
 			},

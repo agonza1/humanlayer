@@ -172,7 +172,7 @@ describe('Persisted automatic delivery', () => {
 					.set({ status: 'ready_for_input' })
 					.where(eq(sessions.id, current.managedSessionId))
 		}
-		const complete = (leaseId: string, heads = [head], error: string | null = null) =>
+		const complete = (leaseId: string, heads: DeliveryHead[] = [head], error: string | null = null) =>
 			locked((tx, row) => completeTaskDelivery(tx, row, leaseId, heads, error))
 		const reachReview = async () => {
 			await claim()
@@ -1061,6 +1061,72 @@ describe('Persisted automatic delivery', () => {
 			thread,
 		}
 	}
+
+	it.each(['exact merge', 'different head', 'still open', 'owner input', 'pending approval'] as const)(
+		'reconciles stale delivery blockers only for reviewed completion with no outstanding gates (%s)',
+		async (scenario) => {
+			const f = await fixture('pr-only', uuidv7())
+			await f.reachReview()
+			expect(await f.review()).toBe(true)
+			await f.idle()
+			const before = await f.state()
+			await db
+				.update(tasks)
+				.set({
+					automatic_delivery: {
+						...before,
+						phase: 'attention',
+						managedSessionId: null,
+						managedAt: Date.now() - 10 * 60_000,
+						recoveryAttempts: 1,
+						attention: 'Verification expired after the review completed.',
+					},
+					...(scenario === 'owner input' && {
+						task_attention: {
+							id: uuidv7(),
+							revision: 1,
+							authorizedBy: 'owner',
+							kind: 'owner_input',
+							reason: 'Confirm the release checklist.',
+							responsible: 'Task owner',
+							nextAction: 'Check production acceptance.',
+							openedAt: Date.now(),
+							updatedAt: Date.now(),
+						},
+					}),
+				})
+				.where(eq(tasks.id, f.taskId))
+			const action = await f.claim(true)
+			expect(action?.kind).toBe('observe')
+			if (scenario === 'pending approval')
+				await db.insert(approvals).values({
+					task_id: f.taskId,
+					session_id: f.source.id,
+					organization_id: organizationId,
+					user_id: 'owner',
+					resource_owner_user_id: 'owner',
+					host_id: f.source.host_id,
+					status: 'pending',
+				})
+			expect(
+				await f.complete(action!.leaseId, [
+					{
+						...before.heads[0]!,
+						merged: scenario !== 'still open',
+						draft: false,
+						...(scenario === 'different head' && { sha: 'b'.repeat(40) }),
+					},
+				]),
+			).toBe(true)
+			const [row] = await db.select().from(tasks).where(eq(tasks.id, f.taskId))
+			const completed = scenario === 'exact merge'
+			expect(row?.archived).toBe(completed)
+			expect(await f.state()).toMatchObject({
+				phase: completed ? 'archived' : 'attention',
+				reviews: before.reviews,
+			})
+		},
+	)
 
 	it('reconciles an existing managed blocker and fences a grant revoked before dispatch', async () => {
 		const f = await fixture()

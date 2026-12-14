@@ -18,7 +18,7 @@ import {
 	type SlackBlockerDispatch,
 } from '../../db/delivery-blocker-alerts'
 import {
-	CHECKOUT_OBSERVATION_BLOCKERS,
+	PR_OBSERVATION_BLOCKERS,
 	completeImplementationInspection,
 	readTaskReconciliation,
 	reconcileImplementation,
@@ -68,7 +68,7 @@ export const claimDeliveryProcedure = daemonBase.delivery.claim
 								sql`${reconciliation} #>> '{decision,status}' = 'blocked'`,
 								inArray(
 									sql<string>`${reconciliation} #>> '{decision,reason}'`,
-									CHECKOUT_OBSERVATION_BLOCKERS,
+									PR_OBSERVATION_BLOCKERS,
 								),
 								sql`coalesce((${reconciliation} ->> 'observeAfter')::bigint, 0) <= ${now}`,
 							)

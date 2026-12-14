@@ -233,6 +233,7 @@ export const AutomaticDeliverySchema = z.object({
 	recoveryAttempts: z.number().int().min(0).max(1),
 	managedSessionId: z.uuid().nullable(),
 	managedAt: z.number(),
+	claimLatencyMs: z.number().int().nonnegative().optional(),
 	deliverySessionIds: z.array(z.uuid()).max(10),
 	workRevision: z.string(),
 	heads: z.array(DeliveryHeadSchema),

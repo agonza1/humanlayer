@@ -225,6 +225,61 @@ describe('Implementation reconciliation', () => {
 		}
 	}
 
+	it('updates a stale draft blocker after a fresh GitHub read confirms the merge', async () => {
+		const f = await fixture()
+		await f.plan()
+		const inspection = await f.claim()
+		expect(
+			await f.locked((tx, task) =>
+				completeImplementationInspection(tx, task, {
+					hostId: f.hostId,
+					leaseId: inspection!.leaseId,
+					heads: [{ ...f.target, draft: true }],
+					error: null,
+				}),
+			),
+		).toBe(true)
+		expect((await f.state()).decision).toMatchObject({ status: 'blocked', reason: 'pr-not-ready' })
+		const observe = await f.claim(true)
+		expect(observe?.kind).toBe('observe')
+		expect(
+			await f.locked((tx, task) =>
+				completeImplementationInspection(tx, task, {
+					hostId: f.hostId,
+					leaseId: observe!.leaseId,
+					heads: [{ ...f.target, merged: true, draft: false }],
+					error: null,
+				}),
+			),
+		).toBe(true)
+		expect(await f.board()).toMatchObject({
+			columnId: 'in-review',
+			delivery: {
+				status: 'blocked',
+				reason: 'GitHub merge confirmed. Assign independent review for the merged changes.',
+			},
+		})
+		expect((await f.read()).archived).toBe(false)
+	})
+
+	it('retains the recorded verification claim wait after the worker finishes', async () => {
+		const f = await fixture()
+		await f.plan()
+		const queued = await f.state()
+		await f.locked((tx, task) =>
+			saveTaskReconciliation(tx, task, {
+				...queued,
+				verificationQueuedAt: Date.now() - 3_000,
+			}),
+		)
+		const claim = await f.claim()
+		expect(claim?.kind).toBe('inspect')
+		expect(await f.complete(claim!.leaseId)).toMatchObject({ accepted: true })
+		const metrics = (await f.board()).deliveryMetrics
+		expect(metrics?.claimLatencyMs).toBeGreaterThanOrEqual(3_000)
+		expect(metrics?.recoveryAttempts).toBe(0)
+	})
+
 	it('serves the earliest verification deadline first for a shared host', async () => {
 		const first = await fixture()
 		const second = await fixture({ hostId: first.hostId })

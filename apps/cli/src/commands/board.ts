@@ -102,6 +102,7 @@ export async function readBoard(sync: BoardSync, appOrigin: string, projectId?: 
 				projectId: task.project_id,
 				status: state.status,
 				delivery: state.delivery,
+				deliveryMetrics: state.deliveryMetrics,
 				attention: state.attention,
 				workflowLabel: state.workflowLabel,
 				lastUpdatedAt: state.lastUpdatedAtMs === null ? null : new Date(state.lastUpdatedAtMs).toISOString(),
