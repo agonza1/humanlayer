@@ -26,7 +26,7 @@ export function createOwnedBashTool(options: {
 	}
 	return defineTool({
 		name: 'bash',
-		description: `${BASH_DESCRIPTION}\n${VERIFICATION_INSTRUCTIONS}`,
+		description: `${BASH_DESCRIPTION}\n${VERIFICATION_INSTRUCTIONS}${process.env.HUMANLAYER_VERIFICATION_BUN ? ' For one-shot verification in a managed HumanLayer worktree, set dependencies=humanlayer-bun if Bun packages are needed. This prepares and safely retires job-owned dependencies. Reuse existing dependencies. Do not run a separate install or leave background jobs.' : ''}`,
 		input: z.object({
 			command: z.string(),
 			timeout: z.number().positive().default(120_000),
@@ -35,12 +35,21 @@ export function createOwnedBashTool(options: {
 			execution: z.enum(['ordinary', 'verification']),
 			scope: z.string().default('repository'),
 			finding: z.string().default(''),
+			dependencies: z.literal('humanlayer-bun').optional(),
 		}),
 		execute: async (input, ctx) => {
 			const cwd = input.workdir ?? options.cwd
 			if (input.execution === 'verification') {
-				return executeVerification({ ...options, ...input, env: verificationEnv, cwd, signal: ctx.signal })
+				return executeVerification({
+					...options,
+					...input,
+					workspace: options.cwd,
+					env: verificationEnv,
+					cwd,
+					signal: ctx.signal,
+				})
 			}
+			if (input.dependencies) return 'Managed Bun dependencies require execution=verification.'
 			const result = await runOwnedCommand(input.command, {
 				cwd,
 				env: options.env,

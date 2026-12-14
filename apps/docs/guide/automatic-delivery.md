@@ -189,4 +189,15 @@ Set `HUMANLAYER_STORAGE_ROOT` in the daemon environment to an existing absolute,
 
 Each verification gets its own temporary directory. The daemon removes empty directories on exit. Nonempty successful results get a private completion marker for Sentinel to check against age, process and ownership safeguards. Failed, interrupted or abandoned output follows normal scratch retention. Save deliverables outside scratch.
 
+For local CodeLayer verification on macOS, set `HUMANLAYER_VERIFICATION_BUN` to the trusted Bun executable
+and `HUMANLAYER_VERIFICATION_BUN_OWNER` to the absolute Git metadata directory for the enrolled HumanLayer clone.
+Keep `BUN_INSTALL_CACHE_DIR` on the same volume as the task checkouts. The Bash tool accepts `dependencies=humanlayer-bun`
+for one-shot verification in the current task checkout. It reuses an existing installation or stages an isolated
+copy-on-write installation from the persistent package cache. The lockfile and installation inputs must match
+the configured clone's trusted main branch for a new installation.
+
+When the verification command finishes, HumanLayer rechecks the files it created and their open handles before retiring
+that installation. It preserves existing dependencies, altered or in-use trees and outputs of cancelled or interrupted jobs.
+Save durable output outside generated dependency directories and do not leave background checks running.
+
 Optionally set `HUMANLAYER_STORAGE_HANDOFF` to a separate existing private directory for archive review records. The owning host records the task, directory, repository and reviewed merged heads after automatic delivery reaches archived status. A record is only a review hint. Recheck current task state, local changes, live references and exact publication before removing anything. The daemon never removes a worktree. Unset the variables to disable these features on the next daemon launch.
