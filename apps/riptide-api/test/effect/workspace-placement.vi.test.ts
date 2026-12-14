@@ -229,7 +229,8 @@ describe('V2 workspace placements', () => {
 				createSessionV2(request(fixture, { ...selection, ...overrides }))
 			yield* selectManagedSources(fixture)
 			// A registration without a catalog retains bundled capabilities.
-			expect((yield* createSession({ effort: 'max', fastMode: true })).result).toBe('created')
+			const replayable = request(fixture, { ...selection, effort: 'max', fastMode: true })
+			expect((yield* createSessionV2(replayable)).result).toBe('created')
 			yield* postgres.query(
 				postgres.client
 					.update(onlineHosts)
@@ -241,6 +242,7 @@ describe('V2 workspace placements', () => {
 						),
 					),
 			)
+			expect((yield* createSessionV2(replayable)).result).toBe('already-exists')
 			for (const overrides of [{ effort: 'max' }, { fastMode: true }] as const) {
 				expect(yield* createTask(overrides).pipe(Effect.flip)).toMatchObject({
 					_tag: 'UnsupportedCodexLaunchOption',
@@ -478,7 +480,14 @@ describe('V2 workspace placements', () => {
 					host_id: fixture.hostId,
 				}),
 			)
-			const input = request(fixture, { draftId, sessionId: draftId })
+			const input = request(fixture, {
+				draftId,
+				sessionId: draftId,
+				codingAgent: 'codelayer',
+				provider: 'codex',
+				model: 'gpt-6.2-sol',
+				effort: 'max',
+			})
 			// Exercise the procedure boundary too: dropping draftId here leaves the draft unlaunched.
 			const result = yield* Effect.promise(async () => {
 				const runtime = createRuntimeWithTestPostgresLayer(db)
@@ -494,6 +503,17 @@ describe('V2 workspace placements', () => {
 				}
 			})
 			expect(result.result).toBe('created')
+			yield* postgres.query(
+				postgres.client
+					.update(onlineHosts)
+					.set({ supported_models: narrowCodexCatalog })
+					.where(
+						and(
+							eq(onlineHosts.organization_id, fixture.organizationId),
+							eq(onlineHosts.host_id, fixture.hostId),
+						),
+					),
+			)
 			expect((yield* createSessionV2(input)).result).toBe('already-exists')
 			const [session] = yield* postgres.query(
 				postgres.client.select().from(sessions).where(eq(sessions.id, draftId)),

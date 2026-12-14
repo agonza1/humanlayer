@@ -7,7 +7,7 @@ import { workspaces, workspaceSelectSchema } from '@humanlayer/db/tables/workspa
 import type { CreateSessionV2Input } from '@humanlayer/riptide-api-contract/api/sessions/v2/create'
 import { resolveTaskWorkspacePathSegment } from '@humanlayer/riptide-api-contract/lib/task-workspace-path'
 import * as Sentry from '@sentry/node'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, ne } from 'drizzle-orm'
 import { Effect } from 'effect'
 
 import { canWriteSession, checkTaskWritePermission } from '../../db/task-auth'
@@ -126,7 +126,6 @@ export const createSessionV2 = Effect.fn('project_workspace.create_session_v2')(
 						message: 'The selected host is not registered for this user',
 					})
 				}
-				yield* validateCodexLaunchOptions({ ...input, catalog: host.catalog })
 
 				const defaultRepo = parsedWorkspace.data.repositories.find((repository) => repository.default)
 				if (!defaultRepo) {
@@ -169,6 +168,54 @@ export const createSessionV2 = Effect.fn('project_workspace.create_session_v2')(
 						return yield* new ProjectLocationInvalid({ message: 'Session is no longer a draft' })
 					}
 				}
+
+				const readReplay = () =>
+					Effect.gen(function* () {
+						const [existing] = yield* transaction.query(
+							transaction.client
+								.select({
+									id: sessions.id,
+									title: sessions.title,
+									prompt: sessions.prompt,
+									createdBy: sessions.created_by,
+								})
+								.from(sessions)
+								.where(
+									and(
+										eq(sessions.id, sessionId),
+										eq(sessions.organization_id, input.actor.organizationId),
+										eq(sessions.created_by, input.actor.userId),
+										eq(sessions.task_id, input.taskId),
+										eq(sessions.host_id, input.hostId),
+										input.draftId === undefined ? undefined : ne(sessions.status, 'draft'),
+									),
+								)
+								.limit(1),
+						)
+						if (existing) {
+							const txId = yield* getTransactionId(transaction)
+							return {
+								response: { result: 'already-exists' as const, transactionId: txId, sessionId },
+								titleGeneration:
+									existing.title === null && existing.prompt === input.text
+										? {
+												sessionId: existing.id,
+												userId: existing.createdBy,
+												ticketId: task.ticket_id,
+												taskName: task.name,
+											}
+										: null,
+							}
+						}
+						return null
+					})
+
+				// A successful launch must be replayable after the host refreshes its catalog.
+				if (input.sessionId !== undefined || input.draftId !== undefined) {
+					const replay = yield* readReplay()
+					if (replay) return replay
+				}
+				yield* validateCodexLaunchOptions({ ...input, catalog: host.catalog })
 
 				const placementWorkspace = {
 					id: workspace.id,
@@ -225,41 +272,8 @@ export const createSessionV2 = Effect.fn('project_workspace.create_session_v2')(
 				)
 
 				if (!session) {
-					const [existing] = yield* transaction.query(
-						transaction.client
-							.select({
-								id: sessions.id,
-								title: sessions.title,
-								prompt: sessions.prompt,
-								createdBy: sessions.created_by,
-							})
-							.from(sessions)
-							.where(
-								and(
-									eq(sessions.id, sessionId),
-									eq(sessions.organization_id, input.actor.organizationId),
-									eq(sessions.created_by, input.actor.userId),
-									eq(sessions.task_id, input.taskId),
-									eq(sessions.host_id, input.hostId),
-								),
-							)
-							.limit(1),
-					)
-					if (existing) {
-						const txId = yield* getTransactionId(transaction)
-						return {
-							response: { result: 'already-exists' as const, transactionId: txId, sessionId },
-							titleGeneration:
-								existing.title === null && existing.prompt === input.text
-									? {
-											sessionId: existing.id,
-											userId: existing.createdBy,
-											ticketId: task.ticket_id,
-											taskName: task.name,
-										}
-									: null,
-						}
-					}
+					const replay = yield* readReplay()
+					if (replay) return replay
 					return yield* new ProjectPersistenceUnavailable({ operation: 'create_session' })
 				}
 
