@@ -22,6 +22,7 @@ import {
 	shouldLaunchSession,
 } from '@/handlers/sessions/on-session-launch'
 import { SyncService } from '@/lib/sync-service'
+import logger from '@/logger'
 
 import { createMockDaemonServices } from '../helpers/create-mock-daemon-services'
 import { hasRealClaudeTestEnv } from '../helpers/real-claude'
@@ -260,6 +261,55 @@ describe('daemon fork metadata parsing', () => {
 })
 
 describe('handleLaunchSession', () => {
+	test.each([
+		{ type: 'insert', status: 'ready_for_launch', codingAgent: 'codelayer', provider: 'codex', model: 'gpt-5.4' },
+		{ type: 'update', status: 'waiting_for_workspace', codingAgent: 'claude', provider: null, model: null },
+	] as const)('records managed routing for admitted $type launches without changing the executor', async (input) => {
+		const { mockServices, mockSessionsUpdate } = createMockServices()
+		const sessionId = '00000000-0000-4000-8000-000000000004'
+		const taskId = '00000000-0000-4000-8000-000000000123'
+		Object.assign(mockServices.collections.tasks, { toArray: [{ id: taskId, workspace_spec: null }] })
+		const info = vi.spyOn(logger, 'info').mockImplementation(() => {})
+		try {
+			const change = makeSessionChange({
+				type: input.type,
+				value: {
+					id: sessionId,
+					task_id: taskId,
+					status: input.status,
+					coding_agent: input.codingAgent,
+					provider: input.provider,
+					model: input.model,
+				},
+			})
+
+			await handleLaunchSession(change, mockServices)
+
+			expect(mockSessionsUpdate).toHaveBeenCalledExactlyOnceWith({ sessionId, status: 'launching' })
+			expect(mockServices.executors[input.codingAgent]).toHaveBeenCalledExactlyOnceWith(
+				expect.objectContaining({
+					session: expect.objectContaining({ provider: input.provider, model: input.model }),
+				}),
+				undefined,
+				undefined,
+			)
+			expect(info).toHaveBeenCalledWith(
+				{
+					routing: {
+						entrypoint: 'humanlayer',
+						mode: 'shadow',
+						reason: 'managed_executor',
+						recommended_model: null,
+						effective_model: null,
+					},
+				},
+				`Marked session ${sessionId} as launching`,
+			)
+		} finally {
+			info.mockRestore()
+		}
+	})
+
 	test('dispatches Claude launches through the injected executor registry', async () => {
 		const { mockServices } = createMockServices()
 		const change = makeSessionChange({
