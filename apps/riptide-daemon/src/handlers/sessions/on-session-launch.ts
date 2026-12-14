@@ -177,10 +177,10 @@ export async function handleLaunchSession(
 		})
 		return
 	}
-	if (task && services.automationTargetSessionId === undefined) observeLocalManagedRouting(task, session)
 	const execute = executorForLaunchableAgent(launchableAgent.data, services.executors)
 
 	// Detect fork: if forked_from_session_id is set, read fork metadata from fork_data
+	let forkMeta: NormalizedForkMeta | undefined
 	if (session.forked_from_session_id) {
 		const forkData = z.object({ fork: z.unknown() }).safeParse(session.fork_data)
 		const rawForkMeta = forkData.success ? forkData.data.fork : null
@@ -194,7 +194,7 @@ export async function handleLaunchSession(
 			return
 		}
 
-		const forkMeta = normalizeForkMeta(rawForkMeta)
+		forkMeta = normalizeForkMeta(rawForkMeta) ?? undefined
 		if (!forkMeta) {
 			logger.error({ sessionId: session.id, forkMeta: rawForkMeta }, 'Forked session has invalid fork metadata')
 			await services.orpc.sessions.update({
@@ -204,15 +204,8 @@ export async function handleLaunchSession(
 			})
 			return
 		}
-
-		await runSession({
-			session: typedSession,
-			forkMeta,
-			services,
-			execute,
-		})
-	} else {
-		// Run the session (no resumeSessionId = new session)
-		await runSession({ session: typedSession, services, execute })
 	}
+
+	if (task && services.automationTargetSessionId === undefined) observeLocalManagedRouting(task, session)
+	await runSession({ session: typedSession, forkMeta, services, execute })
 }
