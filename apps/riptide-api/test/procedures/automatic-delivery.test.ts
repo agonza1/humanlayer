@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 
 import { describe, it } from '@effect/vitest'
 import { approvals } from '@humanlayer/db/tables/approvals'
+import { artifacts } from '@humanlayer/db/tables/artifacts'
 import { conversationEvents } from '@humanlayer/db/tables/conversation-events'
 import { onlineHosts } from '@humanlayer/db/tables/online-hosts'
 import { organizationSettings } from '@humanlayer/db/tables/organization-settings'
@@ -58,6 +59,7 @@ import { continueSessionV2Procedure } from '../../src/orpc/api/sessions/v2/conti
 import {
 	acknowledgeDeliveryBlockerProcedure,
 	configureDeliveryAlertsProcedure,
+	submitPostMergeReviewProcedure,
 	decideManualMergeProcedure,
 } from '../../src/orpc/api/tasks/delivery'
 import { upsertArtifactProcedure } from '../../src/orpc/daemon/artifacts/upsert'
@@ -1061,6 +1063,111 @@ describe('Persisted automatic delivery', () => {
 			thread,
 		}
 	}
+
+	it.each(['exact', 'changed head', 'changed evidence', 'approval arrives', 'collaborator', 'wrong head'] as const)(
+		'uses fresh merged evidence for a review submitted without a running review session (%s)',
+		async (scenario) => {
+			const f = await fixture('pr-only', uuidv7())
+			await f.reachReview()
+			expect(await f.review()).toBe(true)
+			await f.idle()
+			const before = await f.state()
+			const merged = { ...before.heads[0]!, sha: 'c'.repeat(40), merged: true, draft: false }
+			const previousReview = { ...before.reviews[0]!, verdict: 'repair' as const }
+			await db
+				.update(tasks)
+				.set({
+					automatic_delivery: {
+						...before,
+						phase: 'attention',
+						managedSessionId: null,
+						managedAt: Date.now() - 10 * 60_000,
+						recoveryAttempts: 1,
+						attention: 'The previous head needed repair.',
+						reviews: [previousReview],
+						attentionObservation: { checkedAt: Date.now() - 1_000, heads: [merged] },
+					},
+				})
+				.where(eq(tasks.id, f.taskId))
+			const [evidence] = await db
+				.insert(artifacts)
+				.values({
+					task_id: f.taskId,
+					organization_id: organizationId,
+					resource_owner_user_id: 'owner',
+					created_by: 'owner',
+					file_name: 'independent-review.md',
+					content: 'Independent review passed at ' + merged.sha,
+					content_hash: 'fixture',
+				})
+				.returning()
+			const input = {
+				taskId: f.taskId,
+				review: {
+					requestId: uuidv7(),
+					artifactId: evidence!.id,
+					heads: [scenario === 'wrong head' ? { ...merged, sha: 'b'.repeat(40) } : merged],
+					humanCheckpointsSatisfied: true as const,
+				},
+			}
+			const submit = () =>
+				call(submitPostMergeReviewProcedure, input, {
+					context: createMockApiContext({
+						auth: createMockApiAuth({
+							organizationId,
+							userId: scenario === 'collaborator' ? 'collaborator' : 'owner',
+						}),
+						services: { db, dbReadReplica: db },
+					}),
+				})
+			if (scenario === 'collaborator' || scenario === 'wrong head') {
+				await expect(submit()).rejects.toMatchObject({
+					code: scenario === 'collaborator' ? 'FORBIDDEN' : 'CONFLICT',
+				})
+				expect((await f.state()).postMergeReview).toBeUndefined()
+				return
+			}
+			expect(await submit()).toMatchObject({ review: { status: 'verifying', authorizedBy: 'owner' } })
+			expect((await f.state()).phase).toBe('attention')
+			const observation = await f.claim(true)
+			expect(observation?.kind).toBe('observe')
+			if (scenario === 'changed evidence')
+				await db
+					.update(artifacts)
+					.set({ content: 'Edited evidence for ' + merged.sha })
+					.where(eq(artifacts.id, evidence!.id))
+			if (scenario === 'approval arrives')
+				await db.insert(approvals).values({
+					task_id: f.taskId,
+					session_id: f.source.id,
+					organization_id: organizationId,
+					user_id: 'owner',
+					resource_owner_user_id: 'owner',
+					host_id: f.source.host_id,
+					status: 'pending',
+				})
+			expect(
+				await f.complete(observation!.leaseId, [
+					scenario === 'changed head' ? { ...merged, sha: 'd'.repeat(40) } : merged,
+				]),
+			).toBe(true)
+			const completed = scenario === 'exact'
+			const after = await f.state()
+			expect(after).toMatchObject({
+				phase: completed ? 'archived' : 'attention',
+				passes: before.passes,
+				recoveryAttempts: 1,
+				reviews: [previousReview],
+				postMergeReview: { status: completed ? 'completed' : 'rejected' },
+			})
+			const [row] = await db.select().from(tasks).where(eq(tasks.id, f.taskId))
+			expect(row?.archived).toBe(completed)
+			if (completed)
+				expect(await submit()).toMatchObject({
+					review: { status: 'completed', verifiedAt: expect.any(Number) },
+				})
+		},
+	)
 
 	it.each(['exact merge', 'different head', 'still open', 'owner input', 'pending approval'] as const)(
 		'reconciles stale delivery blockers only for reviewed completion with no outstanding gates (%s)',

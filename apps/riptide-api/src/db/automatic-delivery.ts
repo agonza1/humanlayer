@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 
 import { approvals } from '@humanlayer/db/tables/approvals'
+import { artifacts } from '@humanlayer/db/tables/artifacts'
 import { conversationEvents, conversationEventSelectSchema } from '@humanlayer/db/tables/conversation-events'
 import { onlineHosts } from '@humanlayer/db/tables/online-hosts'
 import { queuedMessages } from '@humanlayer/db/tables/queued-messages'
@@ -22,6 +23,8 @@ import {
 	type DeliveryHead,
 	type DeliveryReview,
 	type DeliveryTarget,
+	type PostMergeReview,
+	type PostMergeReviewInputSchema,
 } from '@humanlayer/schemas/zod/automatic-delivery'
 import { findHostModelCatalogEntry, HostModelCatalogSchema } from '@humanlayer/schemas/zod/model-catalog'
 import * as Sentry from '@sentry/node'
@@ -396,6 +399,7 @@ async function reserveDeliveryAction(
 	canRecoverMergedPublication = false,
 	githubCheckRetry?: DeliveryAction['githubCheckRetry'],
 	manualMergeDecisionId?: string,
+	postMergeReviewId?: string,
 ): Promise<DeliveryAction> {
 	const now = Date.now()
 	const lease = {
@@ -405,6 +409,7 @@ async function reserveDeliveryAction(
 		revision,
 		canRecoverMergedPublication: canRecoverMergedPublication ? (true as const) : undefined,
 		manualMergeDecisionId,
+		postMergeReviewId,
 		githubCheckRetry,
 	}
 	// Passive GitHub observations follow a polling interval, so they do not measure worker wait.
@@ -500,6 +505,109 @@ async function hasPendingDeliveryApproval(tx: Tx, task: Task, history: Session[]
 		)
 		.limit(1)
 	return pendingApproval !== undefined
+}
+
+async function readPostMergeEvidence(tx: Tx, task: Task, artifactId: string, heads: DeliveryHead[]) {
+	const [artifact] = await tx
+		.select({ content: artifacts.content })
+		.from(artifacts)
+		.where(
+			and(
+				eq(artifacts.id, artifactId),
+				eq(artifacts.task_id, task.id),
+				eq(artifacts.organization_id, task.organization_id),
+				eq(artifacts.resource_owner_user_id, task.resource_owner_user_id),
+				eq(artifacts.created_by, task.resource_owner_user_id),
+				eq(artifacts.is_deleted, false),
+				eq(artifacts.storage_type, 'postgres'),
+			),
+		)
+		.for('share')
+	if (!artifact || !heads.every((head) => artifact.content.includes(head.sha))) return null
+	return createHash('sha256').update(artifact.content).digest('hex')
+}
+
+async function canFinishPostMergeReview(
+	tx: Tx,
+	task: Task,
+	delivery: AutomaticDelivery,
+	context: Awaited<ReturnType<typeof deliveryContext>>,
+) {
+	const source = context.history.find((session) => session.id === delivery.sourceSessionId)
+	const earlier = delivery.reviews.at(-1)
+	return Boolean(
+		!task.archived &&
+		!task.is_draft &&
+		delivery.phase === 'attention' &&
+		delivery.authorizedBy === task.resource_owner_user_id &&
+		delivery.recoveryAttempts === 1 &&
+		!delivery.managedSessionId &&
+		!delivery.manualMergeCompletion &&
+		!delivery.manualMergeOffer &&
+		context.allIdle &&
+		!context.untracked &&
+		context.revision === delivery.workRevision &&
+		source?.status === 'ready_for_input' &&
+		!source.archived &&
+		source.host_id === delivery.hostId &&
+		source.created_by === task.resource_owner_user_id &&
+		source.resource_owner_user_id === task.resource_owner_user_id &&
+		earlier?.humanCheckpointsSatisfied &&
+		!earlier.optionalTestGaps &&
+		!earlier.githubCheckBlockers &&
+		(delivery.mode !== 'merge' || earlier.automaticMergeAllowed) &&
+		!earlier.findings.some((finding) => !finding.related && ['P0', 'P1'].includes(finding.priority)) &&
+		!context.history.some((session) => session.status === 'lost' || session.status === 'interrupted') &&
+		!activeTaskAttention(task) &&
+		!(await hasPendingDeliveryApproval(tx, task, context.history)),
+	)
+}
+
+export async function requestPostMergeReview(
+	tx: Tx,
+	task: Task,
+	input: z.infer<typeof PostMergeReviewInputSchema>,
+): Promise<PostMergeReview | null> {
+	const delivery = decodeDelivery(task.automatic_delivery)
+	if (!delivery || delivery.authorizedBy !== task.resource_owner_user_id) return null
+	const existing = delivery.postMergeReview
+	if (existing?.requestId === input.requestId)
+		return existing.artifactId === input.artifactId && sameDeliveryHeads(existing.heads, input.heads)
+			? existing
+			: null
+	if (existing?.status === 'verifying') return null
+
+	const observed = delivery.attentionObservation?.heads
+	const previous = delivery.reviews.at(-1)
+	if (
+		!observed ||
+		!sameDeliveryHeads(observed, input.heads) ||
+		observed.length !== delivery.targets.length ||
+		!observed.every((head) => head.merged && head.draft === false) ||
+		!delivery.targets.every((target) => observed.some((head) => sameTarget(head, target))) ||
+		!delivery.heads.length ||
+		!delivery.heads.every((tracked) =>
+			observed.some((head) => sameTarget(head, tracked) && head.number === tracked.number),
+		) ||
+		!previous ||
+		(sameDeliveryHeads(previous.heads, observed) && deliveryReviewVerdict(previous) !== 'clean') ||
+		!(await canFinishPostMergeReview(tx, task, delivery, await deliveryContext(tx, task, delivery)))
+	)
+		return null
+	const evidenceDigest = await readPostMergeEvidence(tx, task, input.artifactId, observed)
+	if (!evidenceDigest) return null
+
+	const review: PostMergeReview = {
+		...input,
+		heads: observed,
+		authorizedBy: task.resource_owner_user_id,
+		evidenceDigest,
+		requestedAt: Date.now(),
+		status: 'verifying',
+	}
+	delivery.postMergeReview = review
+	await saveDelivery(tx, task, delivery)
+	return review
 }
 
 export async function requestManualMergeDecision(
@@ -719,6 +827,17 @@ export async function claimTaskDelivery(
 		const now = Date.now()
 		const decision = delivery.manualMergeCompletion
 		const pendingDecision = decision?.status === 'verifying' ? decision : undefined
+		const postMergeReview = delivery.postMergeReview
+		const pendingReview = postMergeReview?.status === 'verifying' ? postMergeReview : undefined
+		if (
+			pendingReview &&
+			(now - pendingReview.requestedAt > 3 * DELIVERY_LEASE_MS ||
+				!(await canFinishPostMergeReview(tx, task, delivery, context)))
+		) {
+			pendingReview.status = 'rejected'
+			await saveDelivery(tx, task, delivery)
+			return null
+		}
 		if (
 			pendingDecision &&
 			(!(await optionalManualMergeReview(tx, task, delivery, context, pendingDecision.heads)) ||
@@ -736,7 +855,9 @@ export async function claimTaskDelivery(
 			!context.allIdle ||
 			context.untracked ||
 			(delivery.lease && delivery.lease.expiresAt > now) ||
-			(!pendingDecision && now - delivery.managedAt < ATTENTION_OBSERVATION_INTERVAL_MS)
+			(!pendingDecision &&
+				(!pendingReview || delivery.managedAt > pendingReview.requestedAt) &&
+				now - delivery.managedAt < ATTENTION_OBSERVATION_INTERVAL_MS)
 		)
 			return null
 		return reserveDeliveryAction(
@@ -751,6 +872,7 @@ export async function claimTaskDelivery(
 				? githubCheckBlocker(delivery)
 				: undefined,
 			pendingDecision?.id,
+			pendingReview?.requestId,
 		)
 	}
 	if (delivery.lease) {
@@ -1045,6 +1167,32 @@ export async function completeTaskDelivery(
 						(old) => sameTarget(old, head) && (old.merged !== head.merged || old.draft !== head.draft),
 					),
 				))
+		const postMergeReview = delivery.postMergeReview
+		if (postMergeReview?.status === 'verifying' && lease.postMergeReviewId === postMergeReview.requestId) {
+			const eligible =
+				postMergeReview.authorizedBy === task.resource_owner_user_id &&
+				Date.now() - postMergeReview.requestedAt <= 3 * DELIVERY_LEASE_MS &&
+				(await canFinishPostMergeReview(tx, task, delivery, context)) &&
+				(await readPostMergeEvidence(tx, task, postMergeReview.artifactId, postMergeReview.heads)) ===
+					postMergeReview.evidenceDigest
+			if (
+				eligible &&
+				confirmed &&
+				sameDeliveryHeads(postMergeReview.heads, heads) &&
+				heads.every((head) => head.merged && head.draft === false)
+			) {
+				postMergeReview.status = 'completed'
+				postMergeReview.verifiedAt = Date.now()
+				delivery.heads = heads
+				delivery.attention = null
+				delivery.phase = 'archived'
+				await archiveTaskRows(tx, task.id, task.organization_id, true, true)
+			} else if (!eligible || !error) {
+				postMergeReview.status = 'rejected'
+			}
+			await saveDelivery(tx, task, delivery, { preserveActivity: postMergeReview.status === 'verifying' })
+			return true
+		}
 		const reviewed = delivery.reviews.at(-1)
 		if (
 			confirmed &&

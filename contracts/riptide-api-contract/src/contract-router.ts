@@ -230,6 +230,7 @@ import {
 	decideManualMergeContract,
 	getDeliveryContract,
 	reportDeliveryReviewContract,
+	submitPostMergeReviewContract,
 } from './api/tasks/delivery'
 import { launchTaskDraftContract } from './api/tasks/launch-draft'
 import { listTasksContract } from './api/tasks/list'
@@ -450,6 +451,7 @@ export const RiptideApiContract = {
 			acknowledgeBlocker: acknowledgeDeliveryBlockerContract,
 			get: getDeliveryContract,
 			reportReview: reportDeliveryReviewContract,
+			submitPostMergeReview: submitPostMergeReviewContract,
 			decideManualMerge: decideManualMergeContract,
 		},
 		create: createTaskContract,

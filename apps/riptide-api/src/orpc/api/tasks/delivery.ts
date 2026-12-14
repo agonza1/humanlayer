@@ -7,6 +7,7 @@ import {
 	deliveryContext,
 	lockDeliveryTask,
 	requestManualMergeDecision,
+	requestPostMergeReview,
 	saveDelivery,
 } from '../../../db/automatic-delivery'
 import {
@@ -122,6 +123,23 @@ export const decideManualMergeProcedure = apiBaseOrgRequired.tasks.delivery.deci
 					message: 'Could not record the decision. Refresh the task to check its merge and test gaps.',
 				})
 			return { decision }
+		}),
+	)
+
+export const submitPostMergeReviewProcedure = apiBaseOrgRequired.tasks.delivery.submitPostMergeReview
+	.use(requiresBillingMiddleware)
+	.handler(async ({ input, context, errors }) =>
+		context.services.db.transaction(async (tx) => {
+			const task = await lockDeliveryTask(tx, input.taskId, context.auth.organizationId)
+			if (!task) throw errors.NOT_FOUND()
+			if (task.resource_owner_user_id !== context.auth.userId) throw errors.FORBIDDEN()
+			const review = await requestPostMergeReview(tx, task, input.review)
+			if (!review)
+				throw errors.CONFLICT({
+					message:
+						'Could not verify this review against the task. Check the merged heads, review evidence, and open approvals.',
+				})
+			return { review }
 		}),
 	)
 

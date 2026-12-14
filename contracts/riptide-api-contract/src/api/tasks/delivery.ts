@@ -5,6 +5,8 @@ import {
 	DeliveryTargetSchema,
 	ManualMergeChoiceSchema,
 	ManualMergeCompletionSchema,
+	PostMergeReviewInputSchema,
+	PostMergeReviewSchema,
 } from '@humanlayer/schemas/zod/automatic-delivery'
 import { ImplementationReconciliationSchema } from '@humanlayer/schemas/zod/implementation-reconciliation'
 import z from 'zod/v4'
@@ -41,6 +43,11 @@ export const decideManualMergeContract = contractBuilder
 		}),
 	)
 	.output(z.object({ decision: ManualMergeCompletionSchema }))
+
+export const submitPostMergeReviewContract = contractBuilder
+	.errors({ CONFLICT: { status: 409 } })
+	.input(z.object({ taskId: z.uuidv7(), review: PostMergeReviewInputSchema }))
+	.output(z.object({ review: PostMergeReviewSchema }))
 
 export const reportDeliveryReviewContract = contractBuilder
 	.input(

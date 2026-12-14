@@ -46,6 +46,18 @@ Supply one target object per repository. Inspect state with `humanlayer --local 
 
 `pr-only` performs review/repair and waits for a manual merge before verification and archive. `archive-only` starts with already merged PRs, obtains independent evidence and never merges. Manual-merge and PR-only task instructions and required human checkpoints remain binding.
 
+## Record an independent post-merge review
+
+When a task is blocked after recovery and the existing host has already observed the tracked PRs merged, the owner can submit a clean independent review of those exact heads. Save the review as a text artifact on that task, including every full reviewed PR head SHA and the applicable verification results. Use the existing authenticated CLI:
+
+```sh
+humanlayer --local api tasks delivery submit-post-merge-review \
+  --task-id TASK_UUID \
+  --review '{"requestId":"UUID","artifactId":"TASK_ARTIFACT_UUID","heads":[REVIEWED_HEAD_OBJECTS],"humanCheckpointsSatisfied":true}'
+```
+
+Use the exact heads from the task delivery observation. HumanLayer records the artifact digest and requests a fresh read-only GitHub check from the assigned host. It completes the task only if the heads still match, the work and evidence are unchanged, and owner decisions and approvals are settled. Review history and recovery counts are retained. A rejected request leaves the blocker in place.
+
 ## Resume after a failed GitHub check
 
 An enrolled single-repository automatic-merge task can resume once when independent review records failed GitHub Actions jobs as its sole blocker. After the normal recovery session finishes, the owning host observes the same PR and verifies that the named workflow jobs succeeded on the exact reviewed commit. HumanLayer then runs strict checkout inspection and uses one remaining independent review pass. It checks GitHub again before the merge and verifies the merge before archiving.
