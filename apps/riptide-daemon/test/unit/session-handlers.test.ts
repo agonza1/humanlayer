@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -261,6 +261,85 @@ describe('daemon fork metadata parsing', () => {
 })
 
 describe('handleLaunchSession', () => {
+	test.skipIf(process.platform === 'win32')(
+		'observes only valid in-scope launches and keeps prompt and extra helper output out of receipts',
+		async () => {
+			const { mockServices, mockSessionsUpdate } = createMockServices()
+			const dir = await mkdtemp(join(tmpdir(), 'routing-test-'))
+			const script = join(dir, 'route.py')
+			const taskId = '00000000-0000-4000-8000-000000000123'
+			const task = { id: taskId, project_id: 'pilot', organization_id: 'personal', workspace_spec: null }
+			Object.assign(mockServices.collections.tasks, { toArray: [task] })
+			const info = vi.spyOn(logger, 'info').mockImplementation(() => {})
+			try {
+				await writeFile(
+					script,
+					`import json, os, sys
+assert sys.stdin.read() == 'private fixture'
+assert 'private fixture' not in sys.argv and 'HUMANLAYER_LOCAL_ROUTING_SCRIPT' not in os.environ
+print(json.dumps(dict(entrypoint='humanlayer', mode='shadow', status='accepted',
+    intent_hint='research', classifier='tev1:0.8b-mlx-bf16', effective_model=None,
+    elapsed_ms=10, extra='private fixture')))
+`,
+				)
+				vi.stubEnv('BUILD_TYPE', 'local')
+				vi.stubEnv('HUMANLAYER_LOCAL_ROUTING_SCRIPT', script)
+				vi.stubEnv('HUMANLAYER_LOCAL_ROUTING_PROJECT_ID', 'pilot')
+				vi.stubEnv('HUMANLAYER_LOCAL_ROUTING_ORGANIZATION_ID', 'personal')
+				const value = {
+					id: '00000000-0000-4000-8000-000000000008',
+					task_id: taskId,
+					status: 'ready_for_launch' as const,
+					coding_agent: 'claude' as const,
+					prompt: 'private fixture',
+				}
+				await handleLaunchSession(
+					makeSessionChange({
+						type: 'insert',
+						value: {
+							...value,
+							id: '00000000-0000-4000-8000-000000000009',
+							forked_from_session_id: '00000000-0000-4000-8000-000000000007',
+							fork_data: null,
+						},
+					}),
+					mockServices,
+				)
+				expect(mockSessionsUpdate).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'failed' }))
+				task.organization_id = 'other'
+				await handleLaunchSession(
+					makeSessionChange({
+						type: 'insert',
+						value: { ...value, id: '00000000-0000-4000-8000-000000000010' },
+					}),
+					mockServices,
+				)
+				task.organization_id = 'personal'
+				await handleLaunchSession(makeSessionChange({ type: 'insert', value }), mockServices)
+				expect(mockServices.executors.claude).toHaveBeenCalledTimes(2)
+				await vi.waitFor(
+					() =>
+						expect(info).toHaveBeenCalledWith(
+							expect.objectContaining({
+								sessionId: value.id,
+								status: 'accepted',
+								intent_hint: 'research',
+								effective_model: null,
+							}),
+							'Local routing shadow receipt',
+						),
+					{ timeout: 5000 },
+				)
+				expect(info.mock.calls.filter((call) => call.at(1) === 'Local routing shadow receipt')).toHaveLength(1)
+				expect(JSON.stringify(info.mock.calls)).not.toContain('private fixture')
+			} finally {
+				vi.unstubAllEnvs()
+				info.mockRestore()
+				await rm(dir, { recursive: true, force: true })
+			}
+		},
+	)
+
 	test.each([
 		{ type: 'insert', status: 'ready_for_launch', codingAgent: 'codelayer', provider: 'codex', model: 'gpt-5.4' },
 		{ type: 'update', status: 'waiting_for_workspace', codingAgent: 'claude', provider: null, model: null },

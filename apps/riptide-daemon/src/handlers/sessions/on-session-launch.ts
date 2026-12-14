@@ -24,6 +24,8 @@ import type { SessionChangeMessage } from '@/collections/types'
 import { workspaceSetupStateAllowsSessionLaunch } from '@/lib/workspace/ledger'
 import logger from '@/logger'
 
+import { observeLocalManagedRouting } from './local-routing-shadow'
+
 /**
  * Select the executor for a launchable agent. Exhaustive by design: `Match.exhaustive` stops
  * type-checking the moment a value is added to LAUNCHABLE_CODING_AGENT_VALUES without a branch here,
@@ -101,8 +103,11 @@ export async function handleLaunchSession(
 	const session = change.value
 	if (!shouldLaunchSession(change)) return
 	if (services.automationTargetSessionId !== undefined && session.id !== services.automationTargetSessionId) return
+	const task =
+		session.task_id === null
+			? undefined
+			: services.collections.tasks.toArray.find((candidate) => candidate.id === session.task_id)
 	if (session.task_id !== null) {
-		const task = services.collections.tasks.toArray.find((candidate) => candidate.id === session.task_id)
 		if (task === undefined) return
 		if (workspaceLaunchGate === undefined && task.workspace_spec != null) return
 	}
@@ -175,6 +180,7 @@ export async function handleLaunchSession(
 	const execute = executorForLaunchableAgent(launchableAgent.data, services.executors)
 
 	// Detect fork: if forked_from_session_id is set, read fork metadata from fork_data
+	let forkMeta: NormalizedForkMeta | undefined
 	if (session.forked_from_session_id) {
 		const forkData = z.object({ fork: z.unknown() }).safeParse(session.fork_data)
 		const rawForkMeta = forkData.success ? forkData.data.fork : null
@@ -188,7 +194,7 @@ export async function handleLaunchSession(
 			return
 		}
 
-		const forkMeta = normalizeForkMeta(rawForkMeta)
+		forkMeta = normalizeForkMeta(rawForkMeta) ?? undefined
 		if (!forkMeta) {
 			logger.error({ sessionId: session.id, forkMeta: rawForkMeta }, 'Forked session has invalid fork metadata')
 			await services.orpc.sessions.update({
@@ -198,15 +204,8 @@ export async function handleLaunchSession(
 			})
 			return
 		}
-
-		await runSession({
-			session: typedSession,
-			forkMeta,
-			services,
-			execute,
-		})
-	} else {
-		// Run the session (no resumeSessionId = new session)
-		await runSession({ session: typedSession, services, execute })
 	}
+
+	if (task && services.automationTargetSessionId === undefined) observeLocalManagedRouting(task, session)
+	await runSession({ session: typedSession, forkMeta, services, execute })
 }
