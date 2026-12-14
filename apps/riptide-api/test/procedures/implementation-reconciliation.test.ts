@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -371,6 +372,7 @@ describe('Implementation reconciliation', () => {
 			},
 			opts,
 		)
+		assert.ok(attention)
 		await f.plan()
 		const before = await f.claim()
 		expect(before?.kind).toBe('inspect')
@@ -386,6 +388,7 @@ describe('Implementation reconciliation', () => {
 				opts,
 			)
 			await expect.poll(async () => (await f.state()).decision?.status).toBe('verifying')
+			assert.ok(cleared)
 			expect((await f.read()).updated_at).toBe(BigInt(cleared.updatedAt))
 			const after = await f.claim()
 			expect(after).toMatchObject({ taskId: f.taskId, kind: 'inspect' })
