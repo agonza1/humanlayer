@@ -1,8 +1,11 @@
 import type { TaskAttention } from '@humanlayer/schemas/zod/task-attention'
+import { sql } from 'drizzle-orm'
 
 import { authorTaskAttention } from '../../../db/author-task-attention'
 import { lockDeliveryTask, type DeliveryTransaction } from '../../../db/automatic-delivery'
+import { reopenBlockedVerification } from '../../../db/implementation-reconciliation'
 import { activeTaskAttention, saveTaskAttention } from '../../../db/task-attention'
+import { IMPLEMENTATION_RECONCILIATION_CHANNEL } from '../../../lib/implementation-reconciliation-events'
 import { apiBaseOrgRequired, requiresBillingMiddleware, type ApiContext } from '../../base'
 
 type Cursor = Pick<TaskAttention, 'id' | 'revision'>
@@ -24,7 +27,15 @@ function changeAttention(
 		const previous = activeTaskAttention(task)
 		if (previous?.id !== expected?.id || previous?.revision !== expected?.revision) throw errors.CONFLICT()
 		const attention = change(previous)
-		if (attention !== previous) await saveTaskAttention(tx, task, attention, true)
+		if (attention !== previous) {
+			const cleared = attention.resolvedAt !== undefined && !task.is_draft
+			if (cleared) await reopenBlockedVerification(tx, task)
+			await saveTaskAttention(tx, task, attention, true)
+			if (cleared) {
+				const event = JSON.stringify({ scope: 'task', organizationId: task.organization_id, taskId: task.id })
+				await tx.execute(sql`select pg_notify(${IMPLEMENTATION_RECONCILIATION_CHANNEL}, ${event})`)
+			}
+		}
 		return { attention }
 	})
 }

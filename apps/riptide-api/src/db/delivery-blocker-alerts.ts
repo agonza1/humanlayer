@@ -21,6 +21,8 @@ import {
 } from '@humanlayer/schemas/zod/automatic-delivery'
 import {
 	IMPLEMENTATION_BLOCKERS,
+	isUnclaimedVerificationExpiry,
+	UNCLAIMED_VERIFICATION_EXPIRY,
 	type ImplementationBlocker,
 } from '@humanlayer/schemas/zod/implementation-reconciliation'
 import { decodeTaskAttention } from '@humanlayer/schemas/zod/task-attention'
@@ -42,6 +44,8 @@ import {
 	type DeliveryTransaction,
 } from './automatic-delivery'
 import {
+	implementationSource,
+	readImplementationSessions,
 	readTaskReconciliation,
 	reconcileImplementation,
 	saveTaskReconciliation,
@@ -55,6 +59,7 @@ type AlertDelivery = Pick<BlockerAlert, 'id' | 'slack' | 'origin' | 'slackRoute'
 
 const SLOTS = ['slack', 'origin'] as const
 type Slot = (typeof SLOTS)[number]
+const UNCLAIMED_SLACK_RETRY_MS = 30_000
 
 export type SlackBlockerDispatch = {
 	taskId: string
@@ -361,8 +366,12 @@ function activeBlocker(tx: DeliveryTransaction, task: Task) {
 	}
 	const reconciliation = readTaskReconciliation(task)
 	if (reconciliation.decision?.status !== 'blocked') return null
-	const reason = IMPLEMENTATION_BLOCKERS[reconciliation.decision.reason]
+	const unclaimedVerification = isUnclaimedVerificationExpiry(reconciliation) ? reconciliation : undefined
+	const reason = unclaimedVerification
+		? UNCLAIMED_VERIFICATION_EXPIRY
+		: IMPLEMENTATION_BLOCKERS[reconciliation.decision.reason]
 	return {
+		unclaimedVerification,
 		state: reconciliation,
 		delivery: undefined,
 		routes: reconciliation.alertRoutes ?? delivery?.alertRoutes,
@@ -595,9 +604,38 @@ export async function reserveDeliveryBlockerAlerts(
 		return []
 	const alert = (blocker.state.blockerAlert ??= { ...pendingAlert(), openedAt: Date.now() })
 	const slack = await effectiveSlack(tx, task, blocker.routes)
-	const initial = await reserveAlertDelivery(tx, task, deliveryMessage(task, blocker, false), alert, slack)
+	const message = deliveryMessage(task, blocker, false)
+	let changed = false
+	const expired = blocker.unclaimedVerification
+	if (expired) {
+		if (!message.routes?.origin && (alert.origin.status === 'pending' || alert.origin.status === 'unavailable')) {
+			const source = implementationSource(await readImplementationSessions(tx, task))
+			if (source) {
+				message.routes = { ...message.routes, origin: { kind: 'session', sessionId: source.id } }
+				alert.origin = { status: 'pending' }
+			}
+		}
+		if (expired.wakeAt !== undefined && expired.wakeAt <= now) {
+			expired.wakeAt = undefined
+			expired.unclaimedSlackRetried = true
+			if (slack.route?.standing && (alert.slack.status === 'unavailable' || alert.slack.status === 'failed'))
+				alert.slack = { status: 'pending' }
+			changed = true
+		} else if (
+			expired.wakeAt === undefined &&
+			!expired.unclaimedSlackRetried &&
+			slack.route?.standing &&
+			alert.slack.status !== 'delivered'
+		) {
+			// A persisted wake lets the API retry a confirmed non-delivery without a worker.
+			// Unknown receipts are never retried.
+			expired.wakeAt = now + UNCLAIMED_SLACK_RETRY_MS
+			changed = true
+		}
+	}
+	const initial = await reserveAlertDelivery(tx, task, message, alert, slack)
 	const dispatches = initial.dispatches
-	let changed = initial.changed
+	changed ||= initial.changed
 
 	const anchor = alert.reminder?.reservedAt ?? alert.exhaustedAt
 	const due = anchor !== undefined && now - anchor >= BOARD_REMINDER_INTERVAL_MS
@@ -818,6 +856,7 @@ export async function validateSlackBlockerDispatch(
 			const head = heads.length === 1 ? heads[0] : undefined
 			if (head) githubUrl = `https://github.com/${head.repository}/pull/${head.number}`
 		}
+		if (blocker.unclaimedVerification) guidance = blocker.reason
 		routes = blocker.routes
 	}
 
