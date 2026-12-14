@@ -40,7 +40,7 @@ export type DeliveryTransaction = Tx
 type Task = typeof tasks.$inferSelect
 type Session = typeof sessions.$inferSelect
 
-const DELIVERY_LEASE_MS = 120_000
+export const DELIVERY_LEASE_MS = 120_000
 const ATTENTION_OBSERVATION_INTERVAL_MS = 60_000
 const DIAGNOSIS_HOST_MAX_AGE_MS = 120_000
 // The daemon probes every 30 minutes. Allow time for a slow probe and its next heartbeat.

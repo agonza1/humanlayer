@@ -104,23 +104,25 @@ describe('Implementation reconciliation', () => {
 			draft?: boolean
 			archived?: boolean
 			projectId?: string
+			hostId?: string
 		} = {},
 	) {
 		const { db } = testDb
 		const taskId = uuidv7()
-		const hostId = uuidv7()
+		const hostId = options.hostId ?? uuidv7()
 		const sessionId = uuidv7()
 		const updated = BigInt(Date.now() - (options.age ?? 0))
 		const label = options.label ?? 'rpi:implementation'
 		const branch = `feature-${taskId}`
 		const target = { ...head, branch }
-		await db.insert(onlineHosts).values({
-			organization_id: organizationId,
-			user_id: ownerId,
-			host_id: hostId,
-			status: options.offline ? 'offline' : 'online',
-			last_seen: BigInt(Date.now()),
-		})
+		if (!options.hostId)
+			await db.insert(onlineHosts).values({
+				organization_id: organizationId,
+				user_id: ownerId,
+				host_id: hostId,
+				status: options.offline ? 'offline' : 'online',
+				last_seen: BigInt(Date.now()),
+			})
 		await db.insert(tasks).values({
 			id: taskId,
 			name: 'Existing task',
@@ -222,6 +224,25 @@ describe('Implementation reconciliation', () => {
 			setStatus,
 		}
 	}
+
+	it('serves the earliest verification deadline first for a shared host', async () => {
+		const first = await fixture()
+		const second = await fixture({ hostId: first.hostId })
+		await first.plan()
+		await second.plan()
+		const pending = await second.state()
+		if (pending.decision?.status !== 'verifying') throw new Error('Expected pending verification')
+		const deadlineAt = Date.now() + 60_000
+		await second.locked((tx, task) =>
+			saveTaskReconciliation(tx, task, {
+				...pending,
+				decision: { ...pending.decision!, status: 'verifying', hostId: second.hostId, deadlineAt },
+				wakeAt: deadlineAt,
+			}),
+		)
+		expect(await first.claim()).toMatchObject({ taskId: second.taskId, kind: 'inspect' })
+		expect(await first.claim()).toMatchObject({ taskId: first.taskId, kind: 'inspect' })
+	})
 
 	it('observes a PR updated from another checkout while preserving the legacy write guard and alert receipt', async () => {
 		const { db } = testDb
@@ -390,10 +411,16 @@ describe('Implementation reconciliation', () => {
 			await expect.poll(async () => (await f.state()).decision?.status).toBe('verifying')
 			assert.ok(cleared)
 			expect((await f.read()).updated_at).toBe(BigInt(cleared.updatedAt))
-			const after = await f.claim()
-			expect(after).toMatchObject({ taskId: f.taskId, kind: 'inspect' })
-			expect(after?.leaseId).not.toBe(before?.leaseId)
-			expect(await f.complete(after!.leaseId)).toMatchObject({ accepted: true })
+			let after: Awaited<ReturnType<typeof f.claim>> = null
+			await expect
+				.poll(async () => {
+					after ??= await f.claim()
+					return after
+				})
+				.toMatchObject({ taskId: f.taskId, kind: 'inspect' })
+			const resumed = after as Awaited<ReturnType<typeof f.claim>>
+			expect(resumed?.leaseId).not.toBe(before?.leaseId)
+			expect(await f.complete(resumed!.leaseId)).toMatchObject({ accepted: true })
 			expect(await f.history()).toHaveLength(1)
 		} finally {
 			await stop()

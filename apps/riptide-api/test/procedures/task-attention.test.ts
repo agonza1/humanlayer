@@ -19,7 +19,7 @@ import type { TaskAttention } from '@humanlayer/schemas/zod/task-attention'
 import { call } from '@orpc/server'
 import { eq } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
-import { Effect, Layer } from 'effect'
+import { Effect, Fiber, Layer } from 'effect'
 import { hash } from 'ohash'
 import { uuidv7 } from 'uuidv7'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -66,6 +66,7 @@ describe('Authored task attention', () => {
 	let runtime: AppRuntime
 	let cleanup: () => Promise<void>
 	const sends: Array<{ reason?: string }> = []
+	let slackWait: Promise<void> | undefined
 
 	beforeAll(async () => {
 		const testDb = await createTestDb('task_attention')
@@ -78,7 +79,8 @@ describe('Authored task attention', () => {
 				return {
 					...service,
 					sendDeliveryBlocker: (input: Parameters<typeof service.sendDeliveryBlocker>[0]) =>
-						Effect.sync(() => {
+						Effect.promise(async () => {
+							await slackWait
 							sends.push(input)
 							return confirmed
 						}),
@@ -86,6 +88,7 @@ describe('Authored task attention', () => {
 			}),
 		).pipe(Layer.provide(fakeSlackLayer))
 		runtime = createRuntimeWithTestPostgresLayer(db, { slack })
+		vi.spyOn(runtime, 'runFork')
 	}, 30_000)
 
 	afterAll(async () => {
@@ -180,7 +183,9 @@ describe('Authored task attention', () => {
 				api(),
 			)
 		}
+		const claim = (host?: string) => call(claimDeliveryProcedure, { supportsObservation: true }, daemon(host))
 		return {
+			claim,
 			taskId,
 			organizationId,
 			userId,
@@ -190,7 +195,13 @@ describe('Authored task attention', () => {
 			slackAutomationId,
 			api,
 			daemon,
-			heartbeat: (host?: string) => call(claimDeliveryProcedure, { supportsObservation: true }, daemon(host)),
+			heartbeat: async (host?: string) => {
+				const fork = vi.mocked(runtime.runFork)
+				const start = fork.mock.results.length
+				const result = await claim(host)
+				for (const { value } of fork.mock.results.slice(start)) await Effect.runPromise(Fiber.await(value))
+				return result
+			},
 			read: async () => (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]!,
 			notices: () => db.select().from(conversationEvents).where(eq(conversationEvents.task_id, taskId)),
 			set: (
@@ -319,6 +330,21 @@ describe('Authored task attention', () => {
 			slack: { status: 'unavailable' },
 			origin: { status: 'unavailable' },
 		})
+	})
+
+	it('returns a claim before the Slack provider finishes', async () => {
+		const f = await fixture('both')
+		await f.set(ownerInput)
+		const { promise, resolve } = Promise.withResolvers<void>()
+		slackWait = promise
+		try {
+			expect(await f.claim()).toEqual({ action: null })
+			expect((await f.read()).task_attention?.notice?.slack.status).toBe('unknown')
+		} finally {
+			slackWait = undefined
+			resolve()
+			await expect.poll(async () => (await f.read()).task_attention?.notice?.slack.status).toBe('delivered')
+		}
 	})
 
 	it('reminds about owner input after 24 hours and retains the original notice', async () => {

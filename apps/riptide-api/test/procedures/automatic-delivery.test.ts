@@ -36,7 +36,7 @@ import {
 import { call } from '@orpc/server'
 import { eq } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
-import { Effect, Layer } from 'effect'
+import { Effect, Fiber, Layer } from 'effect'
 import { uuidv7 } from 'uuidv7'
 import { afterAll, beforeAll, expect, vi } from 'vitest'
 import type { z } from 'zod/v4'
@@ -1017,8 +1017,17 @@ describe('Persisted automatic delivery', () => {
 			)
 		const origin = { kind: 'session' as const, sessionId: f.source.id }
 		const slackAutomationId = automation!.id
-		const heartbeat = (supportsObservation = false, supportsMergedPublicationRecovery = false) =>
-			call(claimDeliveryProcedure, { supportsObservation, supportsMergedPublicationRecovery }, { context })
+		const fork = vi.spyOn(runtime, 'runFork')
+		const heartbeat = async (supportsObservation = false, supportsMergedPublicationRecovery = false) => {
+			const start = fork.mock.results.length
+			const response = await call(
+				claimDeliveryProcedure,
+				{ supportsObservation, supportsMergedPublicationRecovery },
+				{ context },
+			)
+			for (const { value } of fork.mock.results.slice(start)) await Effect.runPromise(Fiber.await(value))
+			return response
+		}
 		const completeAction = (leaseId: string, heads: DeliveryHead[], error: string | null = null) =>
 			call(completeDeliveryProcedure, { taskId: f.taskId, leaseId, heads, error }, { context })
 		const completeObservedMerge = (leaseId: string) => completeAction(leaseId, [mergedHead])
