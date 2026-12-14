@@ -286,15 +286,15 @@ describe('capabilities from a host catalog entry', () => {
 		contextWindow: 258_400,
 	}
 
-	test('a model the bundled table does not know is fully described by the probe', () => {
+	test('a discovered model uses the probe within the transport capability', () => {
 		expect(getEffortCapability('codelayer', 'codex', 'gpt-7-nova')).toEqual({ supported: false })
 		expect(getEffortCapability('codelayer', 'codex', 'gpt-7-nova', codexEntry)).toEqual({
 			supported: true,
-			levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+			levels: ['low', 'medium', 'high', 'xhigh', 'max'],
 		})
 		expect(getDefaultEffort('codelayer', 'codex', 'gpt-7-nova', codexEntry)).toBe('medium')
 		expect(getFastModeCapability('codelayer', 'codex', 'gpt-7-nova', codexEntry)).toEqual({ supported: true })
-		expect(isEffortSupported('codelayer', 'codex', 'gpt-7-nova', 'ultra', codexEntry)).toBe(true)
+		expect(isEffortSupported('codelayer', 'codex', 'gpt-7-nova', 'ultra', codexEntry)).toBe(false)
 		expect(isFastModeSupported('codelayer', 'codex', 'gpt-7-nova', true, codexEntry)).toBe(true)
 	})
 

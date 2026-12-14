@@ -206,7 +206,7 @@ describe('api/sessions/update - permissions_mode auto-approve behavior', async (
 			).rejects.toMatchObject({ code: 'BAD_REQUEST' })
 		})
 
-		test.each(['gpt-6-sol', 'gpt-6-luna'])(
+		test.each(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna'])(
 			'accepts CodeLayer Codex %s effort and Fast Mode updates',
 			async (model) => {
 				const sessionId = await seedDraftSession()
@@ -235,7 +235,7 @@ describe('api/sessions/update - permissions_mode auto-approve behavior', async (
 			},
 		)
 
-		test('accepts CodeLayer Codex GPT-6.1 Sol effort updates and rejects Fast Mode', async () => {
+		test('a model-only switch to GPT-6.1 Sol keeps Max and clears Fast Mode', async () => {
 			const sessionId = await seedDraftSession()
 
 			await call(
@@ -244,13 +244,14 @@ describe('api/sessions/update - permissions_mode auto-approve behavior', async (
 					sessionId,
 					codingAgent: 'codelayer',
 					provider: 'codex',
-					model: 'gpt-6.1-sol',
+					model: 'gpt-6.2-sol',
 					effort: 'max',
-					fastMode: false,
+					fastMode: true,
 				},
 				{ context: makeContext() },
 			)
 
+			await call(updateSessionApiProcedure, { sessionId, model: 'gpt-6.1-sol' }, { context: makeContext() })
 			const [updated] = await db.select().from(sessions).where(eq(sessions.id, sessionId)).limit(1)
 			expect(updated).toMatchObject({ model: 'gpt-6.1-sol', effort: 'max', fast_mode: false })
 			await expect(

@@ -5,33 +5,40 @@ import { decodeFoldUsage } from '@/effects/services/fold-sessions/fold-usage'
 
 describe('Fold usage projection', () => {
 	test.each([
-		['gpt-6.1-sol', 0.14],
-		['gpt-6-sol', 0.16],
-		['gpt-6-luna', 0.008],
-	] as const)('uses public pricing and the product context limit for %s', async (model, expectedCostUsd) => {
-		const projection = await Effect.runPromise(
-			decodeFoldUsage(
-				{
-					inputTokens: { total: 240_000, uncached: 40_000, cacheRead: 200_000 },
-					outputTokens: { total: 4_000, text: 2_000, reasoning: 2_000 },
-				},
-				{ provider: 'codex', model },
-			),
-		)
+		['gpt-6.2-sol', 0.14, 475_000],
+		['gpt-6.3-astra', 0.56, 258_400],
+		['gpt-6.2-astra', 0.56, 258_400],
+		['gpt-6.1-terra', 0.07, 475_000],
+		['gpt-6.1-sol', 0.14, 258_400],
+		['gpt-6-sol', 0.16, 258_400],
+		['gpt-6-luna', 0.008, 258_400],
+	] as const)(
+		'uses public pricing and the product context limit for %s',
+		async (model, expectedCostUsd, contextWindowLimit) => {
+			const projection = await Effect.runPromise(
+				decodeFoldUsage(
+					{
+						inputTokens: { total: 240_000, uncached: 40_000, cacheRead: 200_000 },
+						outputTokens: { total: 4_000, text: 2_000, reasoning: 2_000 },
+					},
+					{ provider: 'codex', model },
+				),
+			)
 
-		expect(projection).toMatchObject({
-			contextInputTokens: 240_000,
-			outputTokens: 4_000,
-			contextWindowTokens: 244_000,
-			contextWindowLimit: 258_400,
-			costUsd: expectedCostUsd,
-			billingUsage: {
-				input_tokens: 40_000,
-				output_tokens: 4_000,
-				cache_read_input_tokens: 200_000,
-			},
-		})
-	})
+			expect(projection).toMatchObject({
+				contextInputTokens: 240_000,
+				outputTokens: 4_000,
+				contextWindowTokens: 244_000,
+				contextWindowLimit,
+				costUsd: expectedCostUsd,
+				billingUsage: {
+					input_tokens: 40_000,
+					output_tokens: 4_000,
+					cache_read_input_tokens: 200_000,
+				},
+			})
+		},
+	)
 
 	test('uses the Codex Astra display limit instead of its public API catalog limit', async () => {
 		const projection = await Effect.runPromise(

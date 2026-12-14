@@ -333,28 +333,31 @@ describe('api/tasks/create', async () => {
 		expect((await getTaskOrgAcl(response.task.id, organizationId))?.permission_level).toBe('edit')
 	})
 
-	test.each(['gpt-6-sol', 'gpt-6-luna'])('atomically creates a CodeLayer Codex %s first session', async (model) => {
-		const response = await call(
-			createTaskProcedure,
-			{
-				name: `Task for ${model}`,
-				firstSession: {
-					...firstSessionInput(),
-					codingAgent: 'codelayer',
-					provider: 'codex',
-					model,
-					effort: 'max',
-					fastMode: true,
-					permissionsMode: 'bypass',
+	test.each(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna'])(
+		'atomically creates a CodeLayer Codex %s first session',
+		async (model) => {
+			const response = await call(
+				createTaskProcedure,
+				{
+					name: `Task for ${model}`,
+					firstSession: {
+						...firstSessionInput(),
+						codingAgent: 'codelayer',
+						provider: 'codex',
+						model,
+						effort: 'max',
+						fastMode: true,
+						permissionsMode: 'bypass',
+					},
 				},
-			},
-			{ context: makeContext() },
-		)
+				{ context: makeContext() },
+			)
 
-		expect(response.firstSessionId).toBeTypeOf('string')
-		const [session] = await db.select().from(sessions).where(eq(sessions.id, response.firstSessionId!))
-		expect(session).toMatchObject({ model, provider: 'codex', effort: 'max', fast_mode: true })
-	})
+			expect(response.firstSessionId).toBeTypeOf('string')
+			const [session] = await db.select().from(sessions).where(eq(sessions.id, response.firstSessionId!))
+			expect(session).toMatchObject({ model, provider: 'codex', effort: 'max', fast_mode: true })
+		},
+	)
 
 	test('promotes an owned draft in place with launch fields, side effects, timestamps, and its existing ACL', async () => {
 		const taskId = uuidv7()

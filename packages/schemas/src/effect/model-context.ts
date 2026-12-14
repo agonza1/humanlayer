@@ -2,6 +2,11 @@ import type { CodingAgent } from '../../coding-agent/coding-agent'
 
 export const MODEL_CONTEXT_WINDOW_OVERRIDES = {
 	codex: {
+		// Default effective windows in the Codex catalog, not the public API limits.
+		'gpt-6.2-sol': 475_000,
+		'gpt-6.3-astra': 258_400,
+		'gpt-6.2-astra': 258_400,
+		'gpt-6.1-terra': 475_000,
 		'gpt-6.1-sol': 258_400,
 		'gpt-6-astra': 258_400,
 		'gpt-6-sol': 258_400,

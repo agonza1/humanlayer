@@ -215,7 +215,7 @@ describe('sessions.launch — task_user_settings upsert', async () => {
 		})
 	})
 
-	test.each(['gpt-6-sol', 'gpt-6-luna'])(
+	test.each(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna'])(
 		'launches CodeLayer Codex %s with max effort and Fast Mode',
 		async (model) => {
 			const result = await call(
@@ -269,7 +269,7 @@ describe('sessions.launch — task_user_settings upsert', async () => {
 		},
 	)
 
-	test.each(['gpt-6-sol', 'gpt-6-luna'])(
+	test.each(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna'])(
 		'launches Fold Codex %s with max effort and Fast Mode disabled',
 		async (model) => {
 			const result = await call(

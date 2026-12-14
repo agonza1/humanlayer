@@ -1,9 +1,26 @@
+import { DEFAULT_CODEX_MODEL, DEFAULT_CODEX_REASONING } from '@humanlayer/ai/config'
 import { codexModel } from '@humanlayer/fold-codex'
 import { OpenAiReasoningSummary, openaiModel } from '@humanlayer/fold-core'
 import { xaiModel } from '@humanlayer/fold-xai'
 import { Config, Effect, Option } from 'effect'
 
 import type { FoldModelSelection } from './fold-sessions.schemas'
+
+export function foldModelSelectionFromSession(
+	row:
+		| {
+				provider: string | null
+				model: string | null
+				effort: string | null
+		  }
+		| undefined,
+) {
+	const provider = row?.provider
+	const model = row?.model ?? (provider === 'codex' ? DEFAULT_CODEX_MODEL : undefined)
+	const reasoning =
+		row?.effort ?? (provider === 'codex' && model === DEFAULT_CODEX_MODEL ? DEFAULT_CODEX_REASONING : 'low')
+	return { provider, model, reasoning }
+}
 
 const CUSTOM_CODEX_VARIABLES = [
 	'CODELAYER_CODEX_BASE_URL',

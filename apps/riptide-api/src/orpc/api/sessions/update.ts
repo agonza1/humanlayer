@@ -222,6 +222,25 @@ export const updateSessionApiProcedure = apiBaseOrgRequired.sessions.update
 				}
 				if (changedFields.includes('model')) {
 					updateFields.model = input.model
+					if (effectiveProvider === 'codex') {
+						if (
+							input.effort === undefined &&
+							!isEffortSupported(effectiveCodingAgent, effectiveProvider, effectiveModel, session.effort)
+						) {
+							updateFields.effort = null
+						}
+						if (
+							input.fastMode === undefined &&
+							!isFastModeSupported(
+								effectiveCodingAgent,
+								effectiveProvider,
+								effectiveModel,
+								session.fast_mode,
+							)
+						) {
+							updateFields.fast_mode = false
+						}
+					}
 				}
 				if (changedFields.includes('effort')) {
 					updateFields.effort = input.effort

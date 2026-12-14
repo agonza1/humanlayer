@@ -6,7 +6,7 @@ import { createOpenAI } from '@ai-sdk/openai'
 import type { AgentRun, AgentState } from '@humanlayer/agentlayer-core'
 import { createSkillTool, sanitizeStateForPersistence, startState, userMessage } from '@humanlayer/agentlayer-core'
 import { type AuthInfo, ensureFileAuthStore } from '@humanlayer/agentlayer-provider-auth'
-import { isEffortSupported } from '@humanlayer/ai/config'
+import { DEFAULT_CODEX_MODEL, getDefaultEffort, isEffortSupported } from '@humanlayer/ai/config'
 import {
 	buildProviderOptions,
 	createCodelayerAgent,
@@ -84,6 +84,7 @@ type AnthropicEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 const FIREWORKS_MODEL_ID = 'accounts/fireworks/routers/kimi-k2p5-turbo'
 const RIPTIDE_DEFAULT_MODELS: Record<RiptideCodelayerProviderType, string> = {
 	...DEFAULT_MODELS,
+	codex: DEFAULT_CODEX_MODEL,
 	firepass: FIREWORKS_MODEL_ID,
 }
 
@@ -300,7 +301,17 @@ export async function executeCodelayer(
 			? model
 			: await resolveRiptideModel('codex', researchSubagentModelId, resolveModelContext)
 		: undefined
-	const sessionEffort = isSupportedSessionEffort(provider, modelId, session.effort) ? session.effort : null
+	const configuredEffort = isSupportedSessionEffort(provider, modelId, session.effort) ? session.effort : null
+	const sessionEffort =
+		configuredEffort ??
+		(provider === 'codex' && modelId === DEFAULT_CODEX_MODEL
+			? getDefaultEffort(
+					'codelayer',
+					provider,
+					modelId,
+					findHostModelCatalogEntry(hostModelCatalog, 'codex', modelId),
+				)
+			: null)
 
 	// Fetch effective settings for feature flags
 	let effectiveSettings: EffectiveSettings = DEFAULT_EFFECTIVE_SETTINGS

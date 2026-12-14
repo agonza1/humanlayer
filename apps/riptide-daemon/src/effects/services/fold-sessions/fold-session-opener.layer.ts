@@ -44,7 +44,7 @@ import { resolveSessionWorkspaceView } from '../task-workspace-context/resolve-s
 import { makeFoldAgentDelegation } from './fold-agent-tool'
 import { loadFoldCompatibility } from './fold-compatibility-selection'
 import { layerFoldHostServices } from './fold-host-services'
-import { makeFoldModel } from './fold-model-selection'
+import { foldModelSelectionFromSession, makeFoldModel } from './fold-model-selection'
 import {
 	makeFoldArtifactBashSyncHook,
 	makeFoldArtifactReadSyncHook,
@@ -147,7 +147,7 @@ export const openFoldSession = Effect.fn('fold.open_session')(function* (input: 
 			taskId: row.task_id,
 			workingDirectory: normalizePath(row.working_directory),
 		},
-		model: { provider: row.provider, model: row.model, reasoning: row.effort ?? 'low' },
+		model: foldModelSelectionFromSession(row),
 		forkedFromSessionId: row.forked_from_session_id,
 		codingAgentSessionId: row.coding_agent_session_id,
 		forkData: row.fork_data,

@@ -109,6 +109,10 @@ const CODEX_ALL: CodexReasoningLevel[] = ['low', 'medium', 'high', 'xhigh']
 const CODEX_WITH_MAX: CodexReasoningLevel[] = [...CODEX_ALL, 'max']
 
 const CODEX_REASONING_MODELS = [
+	'gpt-6.2-sol',
+	'gpt-6.3-astra',
+	'gpt-6.2-astra',
+	'gpt-6.1-terra',
 	'gpt-6.1-sol',
 	'gpt-6-astra',
 	'gpt-6-sol',
@@ -125,6 +129,10 @@ type CodexReasoningModel = typeof CodexReasoningModel.Type
 
 /** Reasoning levels available per Codex model id. Models absent from this map don't support reasoning selection. */
 export const CODEX_REASONING_LEVELS_BY_MODEL: Record<CodexReasoningModel, CodexReasoningLevel[]> = {
+	'gpt-6.2-sol': CODEX_WITH_MAX,
+	'gpt-6.3-astra': CODEX_WITH_MAX,
+	'gpt-6.2-astra': CODEX_WITH_MAX,
+	'gpt-6.1-terra': CODEX_WITH_MAX,
 	'gpt-6.1-sol': CODEX_WITH_MAX,
 	'gpt-6-astra': CODEX_WITH_MAX,
 	'gpt-6-sol': CODEX_WITH_MAX,
@@ -144,6 +152,10 @@ export const CODEX_REASONING_LEVELS_BY_MODEL: Record<CodexReasoningModel, CodexR
  * Codex models exposed by Riptide rather than claiming that CodeLayer and Fold share one policy.
  */
 const FOLD_CODEX_REASONING_MODELS = [
+	'gpt-6.2-sol',
+	'gpt-6.3-astra',
+	'gpt-6.2-astra',
+	'gpt-6.1-terra',
 	'gpt-6.1-sol',
 	'gpt-6-astra',
 	'gpt-6-sol',
@@ -159,6 +171,10 @@ const FoldCodexReasoningModel = Schema.Literals(FOLD_CODEX_REASONING_MODELS)
 type FoldCodexReasoningModel = typeof FoldCodexReasoningModel.Type
 
 export const FOLD_CODEX_REASONING_LEVELS_BY_MODEL: Record<FoldCodexReasoningModel, CodexReasoningLevel[]> = {
+	'gpt-6.2-sol': CODEX_WITH_MAX,
+	'gpt-6.3-astra': CODEX_WITH_MAX,
+	'gpt-6.2-astra': CODEX_WITH_MAX,
+	'gpt-6.1-terra': CODEX_WITH_MAX,
 	'gpt-6.1-sol': CODEX_WITH_MAX,
 	'gpt-6-astra': CODEX_WITH_MAX,
 	'gpt-6-sol': CODEX_WITH_MAX,
@@ -194,6 +210,10 @@ export const FAST_MODE_ELIGIBLE_CLAUDE_MODELS: ReadonlySet<string> = new Set([
 
 /** Codex models that are eligible for Fast Mode. */
 export const FAST_MODE_ELIGIBLE_CODEX_MODELS: ReadonlySet<string> = new Set([
+	'gpt-6.2-sol',
+	'gpt-6.3-astra',
+	'gpt-6.2-astra',
+	'gpt-6.1-terra',
 	'gpt-6-astra',
 	'gpt-6-sol',
 	'gpt-6-luna',
@@ -211,6 +231,7 @@ const FAST_MODE_WITHHELD_CODEX_MODELS: ReadonlySet<string> = new Set(['gpt-6.1-s
 export const DEFAULT_CLAUDE_EFFORT: ClaudeEffortLevel = 'high'
 /** Reasoning level used for Codex sessions when none is explicitly selected. */
 export const DEFAULT_CODEX_REASONING: CodexReasoningLevel = 'medium'
+export const DEFAULT_CODEX_MODEL = 'gpt-6.2-sol'
 
 function claudeEffortLevels(model: string): ClaudeEffortLevel[] | undefined {
 	return Option.match(Schema.decodeUnknownOption(ClaudeEffortModel)(model), {
@@ -281,6 +302,9 @@ export function getDefaultEffort(
 ): EffortLevel | undefined {
 	const cap = getEffortCapability(agent, provider, model, catalogEntry)
 	if (!cap.supported) return undefined
+	if (provider === 'codex' && model === DEFAULT_CODEX_MODEL && cap.levels.includes(DEFAULT_CODEX_REASONING)) {
+		return DEFAULT_CODEX_REASONING
+	}
 	const catalogDefault = catalogEntry?.defaultEffort as EffortLevel | undefined
 	if (catalogDefault && cap.levels.includes(catalogDefault)) return catalogDefault
 	if (agent === 'claude') {
@@ -316,6 +340,13 @@ export function getEffortCapability(
 	catalogEntry?: HostModelCatalogEntry | null,
 ): EffortCapability {
 	if (!model) return { supported: false }
+	if (catalogEntry && provider === 'codex' && (agent === 'codelayer' || agent === 'fold')) {
+		// Codex CLI-only modes are not implemented by the HumanLayer transports.
+		const policy = agent === 'fold' ? FOLD_CODEX_REASONING_LEVELS_BY_MODEL : CODEX_REASONING_LEVELS_BY_MODEL
+		const allowed = codexReasoningLevels(model, CodexReasoningModel, policy) ?? CODEX_WITH_MAX
+		const levels = allowed.filter((level) => catalogEntry.effortLevels.includes(level))
+		return levels.length > 0 ? { supported: true, levels } : { supported: false }
+	}
 	if (catalogEntry) {
 		const levels = catalogEntry.effortLevels as EffortLevel[]
 		return levels.length > 0 ? { supported: true, levels } : { supported: false }
@@ -353,7 +384,9 @@ export function getFastModeCapability(
 	if (!model) return { supported: false }
 	// Fast Mode for Claude is disabled for now; only Codex models are eligible.
 	if (agent === 'claude') return { supported: false }
-	if (FAST_MODE_WITHHELD_CODEX_MODELS.has(model)) return { supported: false }
+	if (provider === 'codex' && (agent === 'fold' || FAST_MODE_WITHHELD_CODEX_MODELS.has(model))) {
+		return { supported: false }
+	}
 	if (catalogEntry) return { supported: catalogEntry.supportsFastMode }
 	if (agent === 'codelayer' && provider === 'codex') return { supported: FAST_MODE_ELIGIBLE_CODEX_MODELS.has(model) }
 	return { supported: false }

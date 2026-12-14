@@ -1,3 +1,4 @@
+import { DEFAULT_CODEX_MODEL } from '@humanlayer/ai/config'
 import type { PermissionsMode, Session } from '@humanlayer/db/tables/sessions'
 
 import { createModelRegistry } from '@/lib/model-registry'
@@ -116,7 +117,10 @@ export function pickModel(settings: ComposerSettings, model: ModelOption): Compo
  */
 export function fitSettings(settings: ComposerSettings, catalog: ModelCatalog): ComposerSettings {
 	const own = catalog.models.filter((model) => model.agent === settings.agent)
-	const model = own.find((option) => option.value === settings.model) ?? own[0]
+	const model =
+		own.find((option) => option.value === settings.model) ??
+		(settings.agent === 'codelayer' ? own.find((option) => option.value === DEFAULT_CODEX_MODEL) : undefined) ??
+		own[0]
 	return model ? pickModel(settings, model) : settings
 }
 
@@ -143,9 +147,10 @@ const FEATURED_MODELS = new Set([
 	'opus-5-5',
 	'sonnet-5-5',
 	'haiku-5-5',
-	'gpt-6-1-sol',
-	'gpt-6-1-luna',
-	'gpt-6-astra',
+	'gpt-6-2-sol',
+	'gpt-6-3-astra',
+	'gpt-6-1-terra',
+	'gpt-6-luna',
 ])
 
 /** "claude-opus-5-5", "Opus 5.5" and "GPT-6.1-Sol" all reduce to the same kind of key. */

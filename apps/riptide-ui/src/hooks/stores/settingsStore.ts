@@ -2,6 +2,7 @@ import {
 	type ClaudeEffortLevel,
 	type CodexReasoningLevel,
 	DEFAULT_CLAUDE_EFFORT,
+	DEFAULT_CODEX_MODEL,
 	DEFAULT_CODEX_REASONING,
 } from '@humanlayer/ai/config'
 import type { ExperimentFlags } from '@humanlayer/db/tables/user-settings'
@@ -711,7 +712,7 @@ export const useSettingsStore = create<SettingsState>()(
 			defaultCodelayerProvider: 'codex' as const,
 			defaultCodelayerAnthropicModel: 'claude-opus-4-5' as const,
 			defaultCodelayerCopilotModel: 'gpt-5.4' as const,
-			defaultCodelayerCodexModel: 'gpt-6.1-sol' as const,
+			defaultCodelayerCodexModel: DEFAULT_CODEX_MODEL,
 			defaultCodelayerXaiModel: DEFAULT_XAI_MODEL_ID,
 			defaultCodelayerFirepassModel: 'accounts/fireworks/routers/kimi-k2p6-turbo' as const,
 			defaultDirectory: '~/',
