@@ -35,7 +35,8 @@ describe('settingsStore fresh defaults', () => {
 		expect(state.daemonDrivenWorkspaceSetupEnabled).toBe(true)
 		expect(state.useFoldCodingAgent).toBe(false)
 		expect(state.projectsV2Enabled).toBe(false)
-		expect(state.defaultCodelayerCodexModel).toBe('gpt-6.1-sol')
+		expect(state.defaultCodelayerCodexModel).toBe('gpt-6.2-sol')
+		expect(state.defaultCodelayerCodexEffort).toBe('medium')
 	})
 
 	test('defaults both keybindings to the modifier variants for a fresh store', () => {

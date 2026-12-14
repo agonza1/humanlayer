@@ -41,6 +41,7 @@ import {
 import { projectReadableByActor } from './project-authorization'
 import type { ProjectActorContext } from './project-operations'
 import { generateProjectWorkspaceId } from './project-workspace-id'
+import { validateCodexLaunchOptions } from './validate-codex-launch-options'
 import { ensureWorkspacePlacementWithExecutor } from './workspace-placement'
 
 export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(function* (
@@ -94,7 +95,7 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 
 			const [host] = yield* transaction.query(
 				transaction.client
-					.select({ hostId: onlineHosts.host_id })
+					.select({ catalog: onlineHosts.supported_models })
 					.from(onlineHosts)
 					.where(
 						and(
@@ -189,6 +190,7 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 				const txId = yield* getTransactionId(transaction)
 				return { result: 'already-exists' as const, transactionId: txId, taskId, workspaceId, sessionId }
 			}
+			yield* validateCodexLaunchOptions({ ...input.firstSession, catalog: host.catalog })
 
 			if (
 				delivery.mode !== 'off' &&

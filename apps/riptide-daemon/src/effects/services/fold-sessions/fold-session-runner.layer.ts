@@ -34,11 +34,12 @@ import { normalizePath } from '@/lib/utils'
 
 import { DaemonApi } from '../daemon-api/daemon-api.service'
 import { DaemonCollections } from '../daemon-collections/daemon-collections.service'
+import { hostModelCatalogSnapshot } from '../host-model-catalog/host-model-catalog.service'
 import { DurableStreamFetch } from '../stream-producer/durable-stream-fetch'
 import { StreamProducerLiveForSession } from '../stream-producer/stream-producer.service'
 import { FoldEventProcessor } from './fold-event-processor.service'
 import type { FoldHostServices } from './fold-host-services'
-import { makeFoldModel } from './fold-model-selection'
+import { foldModelSelectionFromSession, makeFoldModel } from './fold-model-selection'
 import { parseFoldPromptCommand } from './fold-prompt-command'
 import { describeFoldPromptFailure } from './fold-session-error-message'
 import { FoldSessionOpener } from './fold-session-opener.service'
@@ -261,11 +262,9 @@ export const FoldSessionRunnerLive = Layer.effect(
 					if (identityInput === null)
 						return yield* new FoldSessionIdentityUnavailableError({ sessionId: input.sessionId })
 					const identity = yield* Schema.decodeUnknownEffect(FoldSessionIdentity)(identityInput)
-					const modelSelection = yield* Schema.decodeUnknownEffect(FoldModelSelection)({
-						provider: row?.provider,
-						model: row?.model,
-						reasoning: row?.effort ?? 'low',
-					})
+					const modelSelection = yield* Schema.decodeUnknownEffect(FoldModelSelection)(
+						foldModelSelectionFromSession(row, Option.getOrUndefined(yield* hostModelCatalogSnapshot)),
+					)
 					const configuredModel = yield* makeFoldModel(modelSelection)
 					const currentRuntime = runtimeForAgent(yield* session.entries, session.rootAgentId)
 					if (

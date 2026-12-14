@@ -1,7 +1,33 @@
 import { onlineHosts } from '@humanlayer/db/tables/online-hosts'
+import { findHostModelCatalogEntry } from '@humanlayer/schemas/zod/model-catalog'
 import { and, eq } from 'drizzle-orm'
 import type { PgDatabase } from 'drizzle-orm/pg-core'
 import type { PostgresJsQueryResultHKT } from 'drizzle-orm/postgres-js'
+
+export async function readHostCodexModelEntry(
+	db: PgDatabase<PostgresJsQueryResultHKT>,
+	input: {
+		hostId: string | null | undefined
+		userId: string
+		organizationId: string
+		provider: string | null | undefined
+		model: string | null | undefined
+	},
+) {
+	if (input.provider !== 'codex' || !input.hostId || !input.model) return null
+	const [host] = await db
+		.select({ catalog: onlineHosts.supported_models })
+		.from(onlineHosts)
+		.where(
+			and(
+				eq(onlineHosts.host_id, input.hostId),
+				eq(onlineHosts.user_id, input.userId),
+				eq(onlineHosts.organization_id, input.organizationId),
+			),
+		)
+		.limit(1)
+	return findHostModelCatalogEntry(host?.catalog, 'codex', input.model)
+}
 
 /**
  * Validate that a host_id belongs to the given user in the given organization.

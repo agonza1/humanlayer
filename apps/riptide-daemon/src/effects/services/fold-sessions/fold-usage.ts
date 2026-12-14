@@ -28,6 +28,17 @@ export interface FoldUsageProjection {
 
 const catalogProvider = (provider: string): string => (provider === 'codex' ? 'openai' : provider)
 
+// Standard short-context OpenAI API estimates for models not yet in Fold's baked catalog.
+const codexPricing = new Map<string, NonNullable<ModelCatalogEntry['pricing']>>([
+	['gpt-6.2-sol', { inputPerMTokens: 2, outputPerMTokens: 10, cacheReadPerMTokens: 0.1, cacheWritePerMTokens: 2.5 }],
+	['gpt-6.3-astra', { inputPerMTokens: 8, outputPerMTokens: 40, cacheReadPerMTokens: 0.4, cacheWritePerMTokens: 10 }],
+	['gpt-6.2-astra', { inputPerMTokens: 8, outputPerMTokens: 40, cacheReadPerMTokens: 0.4, cacheWritePerMTokens: 10 }],
+	[
+		'gpt-6.1-terra',
+		{ inputPerMTokens: 1, outputPerMTokens: 5, cacheReadPerMTokens: 0.05, cacheWritePerMTokens: 1.25 },
+	],
+])
+
 const findCatalogEntry = (selection: FoldUsageModel): ModelCatalogEntry | undefined =>
 	bakedModelCatalog.find(
 		(entry) => entry.providerId === catalogProvider(selection.provider) && entry.modelId === selection.model,
@@ -73,7 +84,8 @@ export const decodeFoldUsage: (
 	if (cacheWrite !== undefined) billingUsageFields.cache_creation_input_tokens = cacheWrite
 	const billingUsage: ModelTokenUsage = billingUsageFields
 	const catalogEntry = findCatalogEntry(selection)
-	const costUsd = catalogEntry === undefined ? undefined : calculateCostUsd(billingUsage, catalogEntry.pricing)
+	const fallbackPricing = selection.provider === 'codex' ? codexPricing.get(selection.model) : undefined
+	const costUsd = calculateCostUsd(billingUsage, catalogEntry?.pricing ?? fallbackPricing ?? null)
 
 	const projection = {
 		contextInputTokens,

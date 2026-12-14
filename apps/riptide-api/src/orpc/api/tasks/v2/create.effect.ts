@@ -102,6 +102,8 @@ export const createTaskV2Procedure = effectOrpcBaseOrganizationRequired.tasks.v2
 					Effect.fail(errors.LOCATION_MISSING({ data: { message: error.message } })),
 				UnsupportedRecipeProfile: (error) =>
 					Effect.fail(errors.UNSUPPORTED_RECIPE({ data: { message: error.message } })),
+				UnsupportedCodexLaunchOption: (error) =>
+					Effect.fail(errors.BAD_REQUEST({ data: { message: error.message } })),
 				ProjectPersistenceUnavailable: () => Effect.fail(errors.SERVICE_UNAVAILABLE()),
 				RepositorySourcesRequired: (error) =>
 					Effect.fail(

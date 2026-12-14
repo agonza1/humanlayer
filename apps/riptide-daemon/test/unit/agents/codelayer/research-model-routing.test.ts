@@ -49,6 +49,14 @@ describe('getResearchSubagentModelId', () => {
 		expect(getResearchSubagentModelId('codex', 'gpt-6-astra', catalog)).toBe('gpt-5.6-terra')
 	})
 
+	test.each(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.1-terra'])(
+		'prefers the current Terra for %s when the host offers it',
+		(model) => {
+			const catalog = catalogWithCodexModels([model, 'gpt-5.6-terra', 'gpt-6.1-terra'])
+			expect(getResearchSubagentModelId('codex', model, catalog)).toBe('gpt-6.1-terra')
+		},
+	)
+
 	test('stops routing once the backend no longer offers Terra', () => {
 		const catalog = catalogWithCodexModels(['gpt-6-astra', 'gpt-6-sol'])
 		expect(getResearchSubagentModelId('codex', 'gpt-6-astra', catalog)).toBeUndefined()

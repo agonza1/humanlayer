@@ -135,7 +135,8 @@ describe('createModelRegistry with a host catalog', () => {
 
 	test('Codex keeps the backend order and the bundled versions the backend dropped', () => {
 		const offered = values(hostModels.optionsFor({ agent: 'codelayer', provider: 'codex' }))
-		expect(offered.slice(0, 3)).toEqual(['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol'])
+		expect(offered.slice(0, 3)).toEqual(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-terra'])
+		expect(offered.indexOf('gpt-6-astra')).toBeLessThan(offered.indexOf('gpt-6-sol'))
 		expect(offered).not.toContain('codex-auto-review')
 		expect(offered.slice(-2)).toEqual(['gpt-5.4', 'gpt-5.4-mini'])
 	})
@@ -159,7 +160,11 @@ describe('createModelRegistry with a host catalog', () => {
 				'codex',
 			),
 		)
-		expect(merged.slice(0, 5)).toEqual(['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol'])
+		expect(
+			merged
+				.filter((id) => !['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-terra', 'gpt-6.2-astra'].includes(id))
+				.slice(0, 5),
+		).toEqual(['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-sol'])
 		expect(merged).toContain('gpt-5.6-terra')
 		expect(merged.slice(-2)).toEqual(['gpt-5.4', 'gpt-5.4-mini'])
 	})
@@ -189,7 +194,7 @@ describe('createModelRegistry with a host catalog', () => {
 
 	test('capabilities come from the probe for a host model', () => {
 		const sol = hostModels.capabilitiesOf({ agent: 'codelayer', provider: 'codex', model: 'gpt-6-sol' })
-		expect(sol.effort).toEqual({ supported: true, levels: ['low', 'medium', 'ultra'] })
+		expect(sol.effort).toEqual({ supported: true, levels: ['low', 'medium'] })
 		expect(sol.defaultEffort).toBe('medium')
 		expect(sol.fastMode).toEqual({ supported: true })
 		expect(sol.autoMode).toEqual({ supported: false, defaultsToAuto: false })
@@ -197,6 +202,20 @@ describe('createModelRegistry with a host catalog', () => {
 		const opus = hostModels.capabilitiesOf({ agent: 'claude', provider: 'anthropic', model: 'opus[1m]' })
 		expect(opus.autoMode).toEqual({ supported: true, defaultsToAuto: true })
 		expect(opus.fastMode).toEqual({ supported: false })
+	})
+
+	test.each(['codelayer', 'fold'] as const)('keeps the routine Codex default at medium for %s', (agent) => {
+		const entry = {
+			...catalog.codex.models[0]!,
+			value: 'gpt-6.2-sol',
+			effortLevels: ['low', 'medium', 'max', 'ultra'],
+			defaultEffort: 'low',
+		}
+		const registry = createModelRegistry({ ...catalog, codex: { status: 'ok', models: [entry] } })
+		const caps = registry.capabilitiesOf({ agent, provider: 'codex', model: entry.value })
+		expect(caps.defaultEffort).toBe('medium')
+		expect(caps.effort).toEqual({ supported: true, levels: ['low', 'medium', 'max'] })
+		expect(caps.fastMode.supported).toBe(agent === 'codelayer')
 	})
 
 	test('a model the host did not report falls back to the bundled rules', () => {

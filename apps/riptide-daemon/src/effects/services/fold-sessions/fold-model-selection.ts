@@ -1,9 +1,42 @@
+import {
+	DEFAULT_CODEX_MODEL,
+	DEFAULT_CODEX_REASONING,
+	getDefaultEffort,
+	isEffortSupported,
+} from '@humanlayer/ai/config'
 import { codexModel } from '@humanlayer/fold-codex'
 import { OpenAiReasoningSummary, openaiModel } from '@humanlayer/fold-core'
 import { xaiModel } from '@humanlayer/fold-xai'
+import { findHostModelCatalogEntry, type HostModelCatalog } from '@humanlayer/schemas/zod/model-catalog'
 import { Config, Effect, Option } from 'effect'
 
 import type { FoldModelSelection } from './fold-sessions.schemas'
+
+export function foldModelSelectionFromSession(
+	row:
+		| {
+				provider: string | null
+				model: string | null
+				effort: string | null
+		  }
+		| undefined,
+	catalog?: HostModelCatalog,
+) {
+	const provider = row?.provider
+	const model = row?.model ?? (provider === 'codex' ? DEFAULT_CODEX_MODEL : undefined)
+	const entry = provider === 'codex' ? findHostModelCatalogEntry(catalog, provider, model) : null
+	if (entry) {
+		const effort = row?.effort
+		const reasoning =
+			effort != null && isEffortSupported('fold', provider, model, effort, entry)
+				? effort
+				: (getDefaultEffort('fold', provider, model, entry) ?? 'off')
+		return { provider, model, reasoning }
+	}
+	const reasoning =
+		row?.effort ?? (provider === 'codex' && model === DEFAULT_CODEX_MODEL ? DEFAULT_CODEX_REASONING : 'low')
+	return { provider, model, reasoning }
+}
 
 const CUSTOM_CODEX_VARIABLES = [
 	'CODELAYER_CODEX_BASE_URL',

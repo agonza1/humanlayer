@@ -52,6 +52,7 @@ import {
 	type TestRuntimeOptions,
 } from '../utils/effect-procedure-test-runtime'
 import { requireExternalTestServices } from '../utils/external-test-services'
+import { narrowCodexCatalog } from '../utils/narrow-codex-catalog'
 import { createTestDb } from '../utils/test-db'
 
 await requireExternalTestServices()
@@ -333,27 +334,61 @@ describe('api/tasks/create', async () => {
 		expect((await getTaskOrgAcl(response.task.id, organizationId))?.permission_level).toBe('edit')
 	})
 
-	test.each(['gpt-6-sol', 'gpt-6-luna'])('atomically creates a CodeLayer Codex %s first session', async (model) => {
-		const response = await call(
-			createTaskProcedure,
-			{
-				name: `Task for ${model}`,
-				firstSession: {
-					...firstSessionInput(),
-					codingAgent: 'codelayer',
-					provider: 'codex',
-					model,
-					effort: 'max',
-					fastMode: true,
-					permissionsMode: 'bypass',
+	test.each(['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna'])(
+		'atomically creates a CodeLayer Codex %s first session',
+		async (model) => {
+			const response = await call(
+				createTaskProcedure,
+				{
+					name: `Task for ${model}`,
+					firstSession: {
+						...firstSessionInput(),
+						codingAgent: 'codelayer',
+						provider: 'codex',
+						model,
+						effort: 'max',
+						fastMode: true,
+						permissionsMode: 'bypass',
+					},
 				},
-			},
-			{ context: makeContext() },
-		)
+				{ context: makeContext() },
+			)
 
-		expect(response.firstSessionId).toBeTypeOf('string')
-		const [session] = await db.select().from(sessions).where(eq(sessions.id, response.firstSessionId!))
-		expect(session).toMatchObject({ model, provider: 'codex', effort: 'max', fast_mode: true })
+			expect(response.firstSessionId).toBeTypeOf('string')
+			const [session] = await db.select().from(sessions).where(eq(sessions.id, response.firstSessionId!))
+			expect(session).toMatchObject({ model, provider: 'codex', effort: 'max', fast_mode: true })
+		},
+	)
+
+	test('task launch validates against the first session host catalog', async () => {
+		const firstHostId = uuidv7()
+		await db.insert(onlineHosts).values({
+			host_id: firstHostId,
+			organization_id: organizationId,
+			user_id: userId,
+			supported_models: narrowCodexCatalog,
+		})
+		const firstSession = {
+			...firstSessionInput(),
+			hostId: firstHostId,
+			codingAgent: 'codelayer',
+			provider: 'codex',
+			model: 'gpt-6.2-sol',
+			effort: 'medium',
+			fastMode: false,
+		} as const
+		const create = (overrides: { effort?: 'max'; fastMode?: true }) =>
+			call(
+				createTaskProcedure,
+				{
+					name: 'Task on a host with a narrower catalog',
+					firstSession: { ...firstSession, ...overrides },
+				},
+				{ context: makeContext() },
+			)
+		await expect(create({ effort: 'max' })).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+		await expect(create({ fastMode: true })).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+		await expect(create({})).resolves.toMatchObject({ result: 'created' })
 	})
 
 	test('promotes an owned draft in place with launch fields, side effects, timestamps, and its existing ACL', async () => {

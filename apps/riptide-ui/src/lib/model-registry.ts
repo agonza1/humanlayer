@@ -92,10 +92,11 @@ export function mergeHostRowsIntoBundledOrder(
 	provider: ProviderOption,
 ): ReadonlyArray<ModelPickerOption> {
 	let rows: OrderedRow[] = bundled.map((option) => ({ option, fromHost: false }))
+	const rankedHostRows = entries.map((entry) => toHostRow(entry, provider))
 	let previousHostRow: OrderedRow | undefined
 
-	for (const entry of entries) {
-		const hostRow = toHostRow(entry, provider)
+	for (const [index, entry] of entries.entries()) {
+		const hostRow = rankedHostRows[index] ?? toHostRow(entry, provider)
 		const coveredIndex = rows.findIndex((row) => !row.fromHost && hostRowCovers(entry, row.option))
 		if (coveredIndex >= 0) {
 			rows[coveredIndex] = hostRow
@@ -107,7 +108,10 @@ export function mergeHostRowsIntoBundledOrder(
 	}
 
 	const familiesReportedByHost = new Set(entries.map((entry) => modelFamily(entry.value)))
-	return rows.filter((row) => !supersededByVersionedHostRow(familiesReportedByHost)(row)).map((row) => row.option)
+	let hostIndex = 0
+	return rows
+		.filter((row) => !supersededByVersionedHostRow(familiesReportedByHost)(row))
+		.map((row) => (provider === 'codex' && row.fromHost ? (rankedHostRows[hostIndex++] ?? row) : row).option)
 }
 
 export function createModelRegistry(catalog: HostModelCatalog | null): ModelRegistry {

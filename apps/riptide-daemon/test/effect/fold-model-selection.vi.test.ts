@@ -1,7 +1,11 @@
 import { describe, expect, it } from '@effect/vitest'
+import type { HostModelCatalog } from '@humanlayer/schemas/zod/model-catalog'
 import { Cause, ConfigProvider, Effect, Exit } from 'effect'
 
-import { makeFoldModel } from '../../src/effects/services/fold-sessions/fold-model-selection'
+import {
+	foldModelSelectionFromSession,
+	makeFoldModel,
+} from '../../src/effects/services/fold-sessions/fold-model-selection'
 import type { FoldModelSelection } from '../../src/effects/services/fold-sessions/fold-sessions.schemas'
 
 const required = {
@@ -19,9 +23,56 @@ const codexSelection: FoldModelSelection = {
 }
 
 describe('custom Fold Codex configuration', () => {
-	it.effect('preserves canonical GPT-6 Sol and Luna Codex descriptors', () =>
+	it('defaults an unset Codex session to Sol at medium without rewriting an explicit selection', () => {
+		expect(foldModelSelectionFromSession({ provider: 'codex', model: null, effort: null })).toEqual({
+			provider: 'codex',
+			model: 'gpt-6.2-sol',
+			reasoning: 'medium',
+		})
+		expect(foldModelSelectionFromSession({ provider: 'codex', model: 'gpt-6.3-astra', effort: 'max' })).toEqual({
+			provider: 'codex',
+			model: 'gpt-6.3-astra',
+			reasoning: 'max',
+		})
+	})
+
+	it('uses advertised effort when a stored value is no longer supported', () => {
+		const catalog: HostModelCatalog = {
+			probedAt: 1,
+			anthropic: { status: 'unavailable', reason: 'not probed', models: [] },
+			codex: {
+				status: 'ok',
+				models: [
+					{
+						provider: 'codex',
+						value: 'gpt-6.2-sol',
+						label: 'GPT-6.2 Sol',
+						isDefault: true,
+						hidden: false,
+						effortLevels: ['low', 'medium'],
+						supportsFastMode: false,
+						supportsAutoMode: false,
+					},
+				],
+			},
+		}
+		const row = { provider: 'codex', model: 'gpt-6.2-sol', effort: 'max' }
+		expect(foldModelSelectionFromSession(row, catalog).reasoning).toBe('medium')
+		expect(foldModelSelectionFromSession({ ...row, effort: 'low' }, catalog).reasoning).toBe('low')
+		expect(foldModelSelectionFromSession(row).reasoning).toBe('max')
+	})
+
+	it.effect('preserves canonical current and legacy Codex model descriptors', () =>
 		Effect.gen(function* () {
-			for (const modelId of ['gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna']) {
+			for (const modelId of [
+				'gpt-6.2-sol',
+				'gpt-6.3-astra',
+				'gpt-6.2-astra',
+				'gpt-6.1-terra',
+				'gpt-6.1-sol',
+				'gpt-6-sol',
+				'gpt-6-luna',
+			]) {
 				const model = yield* resolveModel({ provider: 'codex', model: modelId, reasoning: 'max' }, {})
 
 				expect(model.activeModel).toMatchObject({

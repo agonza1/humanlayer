@@ -17,7 +17,7 @@ import { uuidv7 } from 'uuidv7'
 
 import { createSessionForLaunch } from '../../../db/create-session-for-launch'
 import { getTxId } from '../../../db/get-tx-id'
-import { validateHostOwnership } from '../../../db/host-auth'
+import { readHostCodexModelEntry, validateHostOwnership } from '../../../db/host-auth'
 import { activeTaskSlugIsAllocated, lockActiveTaskSlugAllocation } from '../../../db/task-slug-allocation'
 import {
 	buildTaskWorkspaceAndWorkflowValues,
@@ -328,6 +328,15 @@ export const createTaskProcedure = apiBaseOrgRequired.tasks.create
 					data: { slug: normalizedSlug, message: slugInTaskUsedMessage(normalizedSlug) },
 				})
 			}
+			const catalogEntry = firstSession
+				? await readHostCodexModelEntry(db, {
+						hostId: firstSession.hostId,
+						userId: context.auth.userId,
+						organizationId: context.auth.organizationId,
+						provider: firstSession.provider,
+						model: firstSession.model,
+					})
+				: null
 			if (
 				firstSession &&
 				!isEffortSupported(
@@ -335,6 +344,7 @@ export const createTaskProcedure = apiBaseOrgRequired.tasks.create
 					firstSession.provider,
 					firstSession.model,
 					firstSession.effort,
+					catalogEntry,
 				)
 			) {
 				throw errors.BAD_REQUEST({ data: { message: 'The selected effort is not supported by this model' } })
@@ -346,6 +356,7 @@ export const createTaskProcedure = apiBaseOrgRequired.tasks.create
 					firstSession.provider,
 					firstSession.model,
 					firstSession.fastMode,
+					catalogEntry,
 				)
 			) {
 				throw errors.BAD_REQUEST({ data: { message: 'Fast mode is not supported by this model' } })
