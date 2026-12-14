@@ -226,6 +226,7 @@ import {
 	decideManualMergeProcedure,
 	getDeliveryProcedure,
 	reportDeliveryReviewProcedure,
+	submitPostMergeReviewProcedure,
 } from './api/tasks/delivery'
 import { launchTaskDraftProcedure } from './api/tasks/launch-draft'
 import { listTasksProcedure } from './api/tasks/list.effect'
@@ -445,6 +446,7 @@ export const apiRouter = os.router({
 			acknowledgeBlocker: acknowledgeDeliveryBlockerProcedure,
 			get: getDeliveryProcedure,
 			reportReview: reportDeliveryReviewProcedure,
+			submitPostMergeReview: submitPostMergeReviewProcedure,
 			decideManualMerge: decideManualMergeProcedure,
 		},
 		create: createTaskProcedure,
