@@ -31,6 +31,7 @@ import { createSessionV2Procedure } from '../../src/orpc/api/sessions/v2/create.
 import { createMockApiAuth, createMockApiContext } from '../mocks'
 import { bindProcedureToRuntime, createRuntimeWithTestPostgresLayer } from '../utils/effect-procedure-test-runtime'
 import { requireExternalTestServices } from '../utils/external-test-services'
+import { narrowCodexCatalog } from '../utils/narrow-codex-catalog'
 import { createTestDb } from '../utils/test-db'
 
 await requireExternalTestServices()
@@ -197,6 +198,61 @@ describe('V2 workspace placements', () => {
 				),
 			)
 		})
+
+	it.effect('validates both workspace launch paths against the selected host catalog', () =>
+		Effect.gen(function* () {
+			const fixture = yield* seed()
+			const postgres = yield* PostgresDb
+			const selection = {
+				codingAgent: 'codelayer',
+				provider: 'codex',
+				model: 'gpt-6.2-sol',
+				effort: 'medium',
+				fastMode: false,
+				permissionsMode: 'bypass',
+			} as const
+			const taskId = uuidv7()
+			const createTask = (overrides: { effort?: 'max'; fastMode?: true }) =>
+				createTaskV2({
+					...CreateTaskV2InputSchema.parse({
+						taskId,
+						workspaceId: uuidv7(),
+						projectId: fixture.projectId,
+						name: 'Codex task',
+						slug: 'codex-task',
+						repositories,
+						firstSession: { hostId: fixture.hostId, text: 'start', ...selection, ...overrides },
+					}),
+					actor: { organizationId: fixture.organizationId, userId: fixture.owner },
+				})
+			const createSession = (overrides: { effort?: 'max'; fastMode?: true }) =>
+				createSessionV2(request(fixture, { ...selection, ...overrides }))
+			yield* selectManagedSources(fixture)
+			// A registration without a catalog retains bundled capabilities.
+			expect((yield* createSession({ effort: 'max', fastMode: true })).result).toBe('created')
+			yield* postgres.query(
+				postgres.client
+					.update(onlineHosts)
+					.set({ supported_models: narrowCodexCatalog })
+					.where(
+						and(
+							eq(onlineHosts.organization_id, fixture.organizationId),
+							eq(onlineHosts.host_id, fixture.hostId),
+						),
+					),
+			)
+			for (const overrides of [{ effort: 'max' }, { fastMode: true }] as const) {
+				expect(yield* createTask(overrides).pipe(Effect.flip)).toMatchObject({
+					_tag: 'UnsupportedCodexLaunchOption',
+				})
+				expect(yield* createSession(overrides).pipe(Effect.flip)).toMatchObject({
+					_tag: 'UnsupportedCodexLaunchOption',
+				})
+			}
+			expect((yield* createTask({})).result).toBe('created')
+			expect((yield* createSession({})).result).toBe('created')
+		}).pipe(Effect.provide(testLayer())),
+	)
 
 	it.effect('creates an isolated same-host collaborator placement without copying owner paths or progress', () =>
 		Effect.gen(function* () {

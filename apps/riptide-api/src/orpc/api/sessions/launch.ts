@@ -9,7 +9,7 @@ import { and, eq } from 'drizzle-orm'
 import { createSessionForLaunch } from '../../../db/create-session-for-launch'
 import { getTxId } from '../../../db/get-tx-id'
 import { guardSessionDeliveryMutation, guardTaskDeliveryMutation } from '../../../db/guard-delivery-mutation'
-import { validateHostOwnership } from '../../../db/host-auth'
+import { readHostCodexModelEntry, validateHostOwnership } from '../../../db/host-auth'
 import { canWriteSession, checkTaskWritePermission } from '../../../db/task-auth'
 import { upsertTaskUserSettingsForSession } from '../../../db/upsert-task-user-settings-for-session'
 import { upsertWorkspaceSetupRowForTaskSession } from '../../../db/upsert-workspace-setup-row-for-task-session'
@@ -56,21 +56,28 @@ export const launchSessionProcedure = apiBaseOrgRequired.sessions.launch
 		// (it only writes rows whose title IS NULL). Same rule as sessions.v2.create.
 		const title = requestedTitle?.trim() ? requestedTitle : null
 
-		if (!isEffortSupported(codingAgent, provider, model, effort)) {
-			throw new ORPCError('BAD_REQUEST', {
-				message: `effort=${effort} not supported for ${codingAgent}/${provider}/${model}`,
-			})
-		}
-		if (!isFastModeSupported(codingAgent, provider, model, fastMode)) {
-			throw new ORPCError('BAD_REQUEST', {
-				message: `fastMode not supported for ${codingAgent}/${provider}/${model}`,
-			})
-		}
 		const organizationId = context.auth.organizationId
 		const { services } = context
 		const { db } = services
 
 		try {
+			const catalogEntry = await readHostCodexModelEntry(db, {
+				hostId,
+				userId: context.auth.userId,
+				organizationId,
+				provider,
+				model,
+			})
+			if (!isEffortSupported(codingAgent, provider, model, effort, catalogEntry)) {
+				throw new ORPCError('BAD_REQUEST', {
+					message: `effort=${effort} not supported for ${codingAgent}/${provider}/${model}`,
+				})
+			}
+			if (!isFastModeSupported(codingAgent, provider, model, fastMode, catalogEntry)) {
+				throw new ORPCError('BAD_REQUEST', {
+					message: `fastMode not supported for ${codingAgent}/${provider}/${model}`,
+				})
+			}
 			const txResult = await db.transaction(async (tx) => {
 				await guardTaskDeliveryMutation(tx, taskId, organizationId)
 				if (draftId) await guardSessionDeliveryMutation(tx, draftId, organizationId)

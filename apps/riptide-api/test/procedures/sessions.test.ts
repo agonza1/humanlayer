@@ -16,12 +16,14 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 
 import { BillingAccessLive } from '../../src/effects/services/billing/billing-access-service-live'
+import { continueSessionProcedure } from '../../src/orpc/api/sessions/continue'
 import { launchSessionProcedure } from '../../src/orpc/api/sessions/launch'
 import type { Services } from '../../src/orpc/base'
 import { billingKvLayerFromTestService, TestBillingKvService } from '../fixtures/billing-kv-runtime'
 import { createMockApiAuth, createMockApiContext } from '../mocks'
 import { createDefaultTestEffectRuntime } from '../utils/effect-procedure-test-runtime'
 import { requireExternalTestServices } from '../utils/external-test-services'
+import { narrowCodexCatalog } from '../utils/narrow-codex-catalog'
 import { createTestDb } from '../utils/test-db'
 
 await requireExternalTestServices()
@@ -235,6 +237,52 @@ describe('sessions.launch — task_user_settings upsert', async () => {
 			)
 
 			expect(result.session).toMatchObject({ model, effort: 'max', fast_mode: true })
+		},
+	)
+
+	test.each(['codelayer', 'fold'] as const)(
+		'checks the selected host catalog when launching %s Codex',
+		async (codingAgent) => {
+			const narrowHostId = randomUUID()
+			await db.insert(onlineHosts).values({
+				host_id: narrowHostId,
+				organization_id: organizationId,
+				user_id: ownerUserId,
+				supported_models: narrowCodexCatalog,
+			})
+			const input = {
+				title: 'Host-aware launch',
+				text: 'Launch Sol',
+				workingDirectory: tmpdir(),
+				hostId: narrowHostId,
+				codingAgent,
+				provider: 'codex',
+				model: 'gpt-6.2-sol',
+				effort: 'medium',
+				fastMode: false,
+				permissionsMode: 'bypass',
+			} as const
+			const launch = (overrides: { effort?: 'max'; fastMode?: true }) =>
+				call(launchSessionProcedure, { ...input, ...overrides }, { context: makeContext(ownerUserId) })
+			await expect(launch({ effort: 'max' })).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+			await expect(launch({ fastMode: true })).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+			const { session } = await launch({})
+			expect(session).toMatchObject({ model: input.model, effort: 'medium', fast_mode: false })
+			await db
+				.update(sessions)
+				.set({ status: 'ready_for_input', effort: 'max', fast_mode: true })
+				.where(eq(sessions.id, session.id))
+			const continueSession = (overrides: { effort?: 'max'; fastMode?: true }) =>
+				call(
+					continueSessionProcedure,
+					{ sessionId: session.id, text: 'Continue', model: input.model, ...overrides },
+					{ context: makeContext(ownerUserId) },
+				)
+			await expect(continueSession({ effort: 'max' })).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+			await expect(continueSession({ fastMode: true })).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+			await expect(continueSession({})).resolves.toMatchObject({ success: true })
+			const [updated] = await db.select().from(sessions).where(eq(sessions.id, session.id))
+			expect(updated).toMatchObject({ effort: null, fast_mode: false, status: 'resuming' })
 		},
 	)
 

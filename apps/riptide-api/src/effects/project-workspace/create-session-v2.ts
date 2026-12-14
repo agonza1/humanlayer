@@ -23,6 +23,7 @@ import {
 } from './errors'
 import type { ProjectActorContext } from './project-operations'
 import { generateProjectWorkspaceId } from './project-workspace-id'
+import { validateCodexLaunchOptions } from './validate-codex-launch-options'
 import { ensureWorkspacePlacementWithExecutor, readSessionDirectoryWithExecutor } from './workspace-placement'
 
 export const createSessionV2 = Effect.fn('project_workspace.create_session_v2')(function* (
@@ -109,7 +110,7 @@ export const createSessionV2 = Effect.fn('project_workspace.create_session_v2')(
 
 				const [host] = yield* transaction.query(
 					transaction.client
-						.select({ hostId: onlineHosts.host_id })
+						.select({ catalog: onlineHosts.supported_models })
 						.from(onlineHosts)
 						.where(
 							and(
@@ -125,6 +126,7 @@ export const createSessionV2 = Effect.fn('project_workspace.create_session_v2')(
 						message: 'The selected host is not registered for this user',
 					})
 				}
+				yield* validateCodexLaunchOptions({ ...input, catalog: host.catalog })
 
 				const defaultRepo = parsedWorkspace.data.repositories.find((repository) => repository.default)
 				if (!defaultRepo) {

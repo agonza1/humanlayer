@@ -1,4 +1,5 @@
 import { describe, expect, it } from '@effect/vitest'
+import type { HostModelCatalog } from '@humanlayer/schemas/zod/model-catalog'
 import { Cause, ConfigProvider, Effect, Exit } from 'effect'
 
 import {
@@ -33,6 +34,32 @@ describe('custom Fold Codex configuration', () => {
 			model: 'gpt-6.3-astra',
 			reasoning: 'max',
 		})
+	})
+
+	it('uses advertised effort when a stored value is no longer supported', () => {
+		const catalog: HostModelCatalog = {
+			probedAt: 1,
+			anthropic: { status: 'unavailable', reason: 'not probed', models: [] },
+			codex: {
+				status: 'ok',
+				models: [
+					{
+						provider: 'codex',
+						value: 'gpt-6.2-sol',
+						label: 'GPT-6.2 Sol',
+						isDefault: true,
+						hidden: false,
+						effortLevels: ['low', 'medium'],
+						supportsFastMode: false,
+						supportsAutoMode: false,
+					},
+				],
+			},
+		}
+		const row = { provider: 'codex', model: 'gpt-6.2-sol', effort: 'max' }
+		expect(foldModelSelectionFromSession(row, catalog).reasoning).toBe('medium')
+		expect(foldModelSelectionFromSession({ ...row, effort: 'low' }, catalog).reasoning).toBe('low')
+		expect(foldModelSelectionFromSession(row).reasoning).toBe('max')
 	})
 
 	it.effect('preserves canonical current and legacy Codex model descriptors', () =>

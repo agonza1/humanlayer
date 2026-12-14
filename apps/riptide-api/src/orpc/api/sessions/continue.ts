@@ -6,6 +6,7 @@ import { and, eq, sql } from 'drizzle-orm'
 
 import { getTxId } from '../../../db/get-tx-id'
 import { guardSessionDeliveryMutation } from '../../../db/guard-delivery-mutation'
+import { readHostCodexModelEntry } from '../../../db/host-auth'
 import { tryEnsureSessionStreamHydrated } from '../../../effects/services/durable-streams/streams'
 import {
 	getSessionAccessControlLevelForClassicProcedure,
@@ -39,6 +40,7 @@ export const continueSessionProcedure = apiBaseOrgRequired.sessions.continue
 						task_id: sessions.task_id,
 						resource_owner_user_id: sessions.resource_owner_user_id,
 						created_by: sessions.created_by,
+						host_id: sessions.host_id,
 						status: sessions.status,
 						coding_agent: sessions.coding_agent,
 						provider: sessions.provider,
@@ -76,18 +78,32 @@ export const continueSessionProcedure = apiBaseOrgRequired.sessions.continue
 				}
 
 				const effectiveModel = model ?? session.model
-				const effectiveEffort = effort !== undefined ? effort : session.effort
-				const effectiveFastMode = fastMode !== undefined ? fastMode : session.fast_mode
+				const catalogEntry = await readHostCodexModelEntry(tx, {
+					hostId: session.host_id,
+					userId: session.created_by,
+					organizationId: context.auth.organizationId,
+					provider: session.provider,
+					model: effectiveModel,
+				})
+				const supportsEffort = (value: string | null | undefined) =>
+					isEffortSupported(session.coding_agent, session.provider, effectiveModel, value, catalogEntry)
+				const supportsFastMode = (value: boolean | null | undefined) =>
+					isFastModeSupported(session.coding_agent, session.provider, effectiveModel, value, catalogEntry)
+				const inheritedEffort = catalogEntry && !supportsEffort(session.effort) ? null : session.effort
+				const inheritedFastMode =
+					catalogEntry && !supportsFastMode(session.fast_mode) ? false : session.fast_mode
+				const effectiveEffort = effort !== undefined ? effort : inheritedEffort
+				const effectiveFastMode = fastMode !== undefined ? fastMode : inheritedFastMode
 
 				// Validate effort and fastMode against capability rules
-				if (!isEffortSupported(session.coding_agent, session.provider, effectiveModel, effectiveEffort)) {
+				if (!supportsEffort(effectiveEffort)) {
 					throw errors.BAD_REQUEST({
 						data: {
 							message: `effort=${effectiveEffort} not supported for ${session.coding_agent}/${session.provider}/${effectiveModel}`,
 						},
 					})
 				}
-				if (!isFastModeSupported(session.coding_agent, session.provider, effectiveModel, effectiveFastMode)) {
+				if (!supportsFastMode(effectiveFastMode)) {
 					throw errors.BAD_REQUEST({
 						data: {
 							message: `fastMode not supported for ${session.coding_agent}/${session.provider}/${effectiveModel}`,

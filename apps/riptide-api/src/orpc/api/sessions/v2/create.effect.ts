@@ -34,6 +34,8 @@ export const createSessionV2Procedure = effectOrpcBaseOrganizationRequired.sessi
 			ProjectNotFound: (error) => Effect.fail(errors.TASK_NOT_FOUND({ data: { taskId: error.projectId } })),
 			ProjectLocationInvalid: (error) =>
 				Effect.fail(errors.HOST_NOT_AUTHORIZED({ message: error.message, data: { message: error.message } })),
+			UnsupportedCodexLaunchOption: (error) =>
+				Effect.fail(errors.BAD_REQUEST({ data: { message: error.message } })),
 			ProjectPersistenceUnavailable: () => Effect.fail(errors.SERVICE_UNAVAILABLE()),
 			RepositorySourcesRequired: (error) =>
 				Effect.fail(

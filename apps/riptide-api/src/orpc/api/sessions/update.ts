@@ -11,7 +11,7 @@ import { and, count, eq, inArray } from 'drizzle-orm'
 
 import { getTxId } from '../../../db/get-tx-id'
 import { guardSessionDeliveryMutation, guardTaskDeliveryMutation } from '../../../db/guard-delivery-mutation'
-import { validateHostOwnership } from '../../../db/host-auth'
+import { readHostCodexModelEntry, validateHostOwnership } from '../../../db/host-auth'
 import { ACTIVE_SESSION_STATUSES } from '../../../db/session-statuses'
 import { checkTaskWritePermission } from '../../../db/task-auth'
 import {
@@ -159,8 +159,30 @@ export const updateSessionApiProcedure = apiBaseOrgRequired.sessions.update
 				const effectiveCodingAgent = input.codingAgent ?? session.coding_agent
 				const effectiveProvider = input.provider ?? session.provider
 				const effectiveModel = input.model ?? session.model
+				const catalogSelectionChanged = changedFields.some(
+					(field) =>
+						field === 'model' || field === 'hostId' || field === 'provider' || field === 'codingAgent',
+				)
+				const catalogEntry =
+					catalogSelectionChanged || input.effort !== undefined || input.fastMode !== undefined
+						? await readHostCodexModelEntry(tx, {
+								hostId: input.hostId === undefined ? session.host_id : input.hostId,
+								userId: changedFields.includes('hostId') ? context.auth.userId : session.created_by,
+								organizationId: context.auth.organizationId,
+								provider: effectiveProvider,
+								model: effectiveModel,
+							})
+						: null
 				if (input.effort !== undefined) {
-					if (!isEffortSupported(effectiveCodingAgent, effectiveProvider, effectiveModel, input.effort)) {
+					if (
+						!isEffortSupported(
+							effectiveCodingAgent,
+							effectiveProvider,
+							effectiveModel,
+							input.effort,
+							catalogEntry,
+						)
+					) {
 						throw errors.BAD_REQUEST({
 							data: {
 								message: `effort=${input.effort} not supported for ${effectiveCodingAgent}/${effectiveProvider}/${effectiveModel}`,
@@ -169,7 +191,15 @@ export const updateSessionApiProcedure = apiBaseOrgRequired.sessions.update
 					}
 				}
 				if (input.fastMode !== undefined) {
-					if (!isFastModeSupported(effectiveCodingAgent, effectiveProvider, effectiveModel, input.fastMode)) {
+					if (
+						!isFastModeSupported(
+							effectiveCodingAgent,
+							effectiveProvider,
+							effectiveModel,
+							input.fastMode,
+							catalogEntry,
+						)
+					) {
 						throw errors.BAD_REQUEST({
 							data: {
 								message: `fastMode not supported for ${effectiveCodingAgent}/${effectiveProvider}/${effectiveModel}`,
@@ -222,24 +252,31 @@ export const updateSessionApiProcedure = apiBaseOrgRequired.sessions.update
 				}
 				if (changedFields.includes('model')) {
 					updateFields.model = input.model
-					if (effectiveProvider === 'codex') {
-						if (
-							input.effort === undefined &&
-							!isEffortSupported(effectiveCodingAgent, effectiveProvider, effectiveModel, session.effort)
-						) {
-							updateFields.effort = null
-						}
-						if (
-							input.fastMode === undefined &&
-							!isFastModeSupported(
-								effectiveCodingAgent,
-								effectiveProvider,
-								effectiveModel,
-								session.fast_mode,
-							)
-						) {
-							updateFields.fast_mode = false
-						}
+				}
+				if (catalogSelectionChanged && effectiveProvider === 'codex') {
+					if (
+						input.effort === undefined &&
+						!isEffortSupported(
+							effectiveCodingAgent,
+							effectiveProvider,
+							effectiveModel,
+							session.effort,
+							catalogEntry,
+						)
+					) {
+						updateFields.effort = null
+					}
+					if (
+						input.fastMode === undefined &&
+						!isFastModeSupported(
+							effectiveCodingAgent,
+							effectiveProvider,
+							effectiveModel,
+							session.fast_mode,
+							catalogEntry,
+						)
+					) {
+						updateFields.fast_mode = false
 					}
 				}
 				if (changedFields.includes('effort')) {

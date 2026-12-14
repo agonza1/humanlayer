@@ -48,6 +48,10 @@ export class UnsupportedRecipeProfile extends Schema.TaggedError<UnsupportedReci
 	'UnsupportedRecipeProfile',
 	{ message: Schema.String },
 ) {}
+export class UnsupportedCodexLaunchOption extends Schema.TaggedError<UnsupportedCodexLaunchOption>()(
+	'UnsupportedCodexLaunchOption',
+	{ message: Schema.String },
+) {}
 export class WorkspaceRepositorySkipNotAllowed extends Schema.TaggedError<WorkspaceRepositorySkipNotAllowed>()(
 	'WorkspaceRepositorySkipNotAllowed',
 	{ message: Schema.String },

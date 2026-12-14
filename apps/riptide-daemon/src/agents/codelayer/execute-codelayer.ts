@@ -6,7 +6,7 @@ import { createOpenAI } from '@ai-sdk/openai'
 import type { AgentRun, AgentState } from '@humanlayer/agentlayer-core'
 import { createSkillTool, sanitizeStateForPersistence, startState, userMessage } from '@humanlayer/agentlayer-core'
 import { type AuthInfo, ensureFileAuthStore } from '@humanlayer/agentlayer-provider-auth'
-import { DEFAULT_CODEX_MODEL, getDefaultEffort, isEffortSupported } from '@humanlayer/ai/config'
+import { DEFAULT_CODEX_MODEL, getDefaultEffort, isEffortSupported, isFastModeSupported } from '@humanlayer/ai/config'
 import {
 	buildProviderOptions,
 	createCodelayerAgent,
@@ -94,14 +94,6 @@ function isCodexReasoningEffort(value: string | null | undefined): value is Code
 
 function isAnthropicEffort(value: string | null | undefined): value is AnthropicEffort {
 	return value === 'low' || value === 'medium' || value === 'high' || value === 'xhigh' || value === 'max'
-}
-
-function isSupportedSessionEffort(
-	provider: RiptideCodelayerProviderType,
-	modelId: string,
-	effort: string | null | undefined,
-): boolean {
-	return isEffortSupported('codelayer', provider, modelId, effort)
 }
 
 function apiKeyFromAuth(auth: AuthInfo | undefined): string | undefined {
@@ -301,17 +293,18 @@ export async function executeCodelayer(
 			? model
 			: await resolveRiptideModel('codex', researchSubagentModelId, resolveModelContext)
 		: undefined
-	const configuredEffort = isSupportedSessionEffort(provider, modelId, session.effort) ? session.effort : null
+	const catalogEntry = provider === 'codex' ? findHostModelCatalogEntry(hostModelCatalog, 'codex', modelId) : null
+	const configuredEffort = isEffortSupported('codelayer', provider, modelId, session.effort, catalogEntry)
+		? session.effort
+		: null
 	const sessionEffort =
 		configuredEffort ??
-		(provider === 'codex' && modelId === DEFAULT_CODEX_MODEL
-			? getDefaultEffort(
-					'codelayer',
-					provider,
-					modelId,
-					findHostModelCatalogEntry(hostModelCatalog, 'codex', modelId),
-				)
+		(provider === 'codex' && (catalogEntry || modelId === DEFAULT_CODEX_MODEL)
+			? getDefaultEffort('codelayer', provider, modelId, catalogEntry)
 			: null)
+	const sessionFastMode = isFastModeSupported('codelayer', provider, modelId, session.fast_mode, catalogEntry)
+		? session.fast_mode
+		: false
 
 	// Fetch effective settings for feature flags
 	let effectiveSettings: EffectiveSettings = DEFAULT_EFFECTIVE_SETTINGS
@@ -655,14 +648,14 @@ export async function executeCodelayer(
 	let providerOptionOverrides
 	if (provider === 'codex') {
 		const supportsConfiguredEffort = isCodexReasoningEffort(sessionEffort)
-		const hasFastMode = session.fast_mode != null
+		const hasFastMode = sessionFastMode != null
 		if (supportsConfiguredEffort && hasFastMode) {
 			providerOptionOverrides = {
 				codex: {
 					reasoningSummary: 'detailed' as const,
 					promptCacheKey: session.id,
 					reasoningEffort: sessionEffort,
-					fastMode: session.fast_mode,
+					fastMode: sessionFastMode,
 				},
 			}
 		} else if (supportsConfiguredEffort) {
@@ -678,7 +671,7 @@ export async function executeCodelayer(
 				codex: {
 					reasoningSummary: 'detailed' as const,
 					promptCacheKey: session.id,
-					fastMode: session.fast_mode,
+					fastMode: sessionFastMode,
 				},
 			}
 		} else {
@@ -713,7 +706,7 @@ export async function executeCodelayer(
 			model: modelId,
 			researchSubagentModel: researchSubagentModelId ?? null,
 			effort: sessionEffort ?? null,
-			fastMode: session.fast_mode ?? null,
+			fastMode: provider === 'codex' ? (sessionFastMode ?? null) : (session.fast_mode ?? null),
 		},
 		'session.start.codelayer',
 	)

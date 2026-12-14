@@ -17,7 +17,7 @@ import {
 } from '@humanlayer/schemas/effect/taskconfiguration'
 import * as Sentry from '@sentry/bun'
 import dedent from 'dedent'
-import { Cause, Effect, Layer, Schema } from 'effect'
+import { Cause, Effect, Layer, Option, Schema } from 'effect'
 
 import { DEFAULT_EFFECTIVE_SETTINGS } from '@/agents/claudecode/effective-settings'
 import { renderContextShardsPromptBlock } from '@/agents/shared/context-shards'
@@ -40,6 +40,7 @@ import { DaemonApi } from '../daemon-api/daemon-api.service'
 import { DaemonCollections } from '../daemon-collections/daemon-collections.service'
 import { DaemonTaskSync } from '../daemon-task-sync'
 import { decodePersistedFoldEntry, makeFoldEventLogSession } from '../fold-event-log/fold-event-log-session'
+import { hostModelCatalogSnapshot } from '../host-model-catalog/host-model-catalog.service'
 import { resolveSessionWorkspaceView } from '../task-workspace-context/resolve-session-workspace-view'
 import { makeFoldAgentDelegation } from './fold-agent-tool'
 import { loadFoldCompatibility } from './fold-compatibility-selection'
@@ -147,7 +148,7 @@ export const openFoldSession = Effect.fn('fold.open_session')(function* (input: 
 			taskId: row.task_id,
 			workingDirectory: normalizePath(row.working_directory),
 		},
-		model: foldModelSelectionFromSession(row),
+		model: foldModelSelectionFromSession(row, Option.getOrUndefined(yield* hostModelCatalogSnapshot)),
 		forkedFromSessionId: row.forked_from_session_id,
 		codingAgentSessionId: row.coding_agent_session_id,
 		forkData: row.fork_data,

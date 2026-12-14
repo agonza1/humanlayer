@@ -16,6 +16,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { updateSessionApiProcedure } from '../../src/orpc/api/sessions/update'
 import { createMockApiAuth, createMockApiContext } from '../mocks'
 import { requireExternalTestServices } from '../utils/external-test-services'
+import { narrowCodexCatalog } from '../utils/narrow-codex-catalog'
 import { createTestDb } from '../utils/test-db'
 
 await requireExternalTestServices()
@@ -234,6 +235,39 @@ describe('api/sessions/update - permissions_mode auto-approve behavior', async (
 				})
 			},
 		)
+
+		test('a model-only switch drops settings the session host does not advertise', async () => {
+			const narrowHostId = randomUUID()
+			await db.insert(onlineHosts).values({
+				host_id: narrowHostId,
+				user_id: userId,
+				organization_id: organizationId,
+				supported_models: narrowCodexCatalog,
+			})
+			const sessionId = await seedDraftSession()
+			await db
+				.update(sessions)
+				.set({
+					host_id: narrowHostId,
+					coding_agent: 'codelayer',
+					provider: 'codex',
+					model: 'gpt-6.3-astra',
+					effort: 'max',
+					fast_mode: true,
+				})
+				.where(eq(sessions.id, sessionId))
+			const selectSol = { sessionId, model: 'gpt-6.2-sol' }
+			const options = { context: makeContext() }
+			await expect(
+				call(updateSessionApiProcedure, { ...selectSol, effort: 'max' }, options),
+			).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+			await expect(
+				call(updateSessionApiProcedure, { ...selectSol, fastMode: true }, options),
+			).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+			await call(updateSessionApiProcedure, selectSol, options)
+			const [updated] = await db.select().from(sessions).where(eq(sessions.id, sessionId))
+			expect(updated).toMatchObject({ model: 'gpt-6.2-sol', effort: null, fast_mode: false })
+		})
 
 		test('a model-only switch to GPT-6.1 Sol keeps Max and clears Fast Mode', async () => {
 			const sessionId = await seedDraftSession()
