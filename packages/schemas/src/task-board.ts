@@ -75,6 +75,12 @@ export type BoardDelivery =
 			alert?: BoardBlockerAlert
 	  }
 
+export interface BoardDeliveryMetrics {
+	claimLatencyMs?: number
+	recoveryAttempts?: number
+	alertIssues?: { failed: number; unavailable: number; unconfirmed: number }
+}
+
 export interface BoardAttention {
 	kind: 'owner_input' | 'external_wait' | 'blocked'
 	source: 'task' | 'session' | 'delivery'
@@ -122,7 +128,14 @@ export function describeAuthoredAttention(authored: TaskAttention): BoardAttenti
 		source: 'task',
 		lastNoticeAt: notice?.reservedAt,
 		alert: notice
-			? { slack: notice.slack.status, origin: notice.origin.status, slackRoute: notice.slackRoute }
+			? {
+					slack: notice.slack.status,
+					origin: notice.origin.status,
+					slackRoute: notice.slackRoute,
+					reminder: notice.reminder
+						? { slack: notice.reminder.slack.status, origin: notice.reminder.origin.status }
+						: undefined,
+				}
 			: undefined,
 	}
 }
@@ -418,7 +431,11 @@ export function describeBoardTask(
 			status: 'blocked',
 			reason: isUnclaimedVerificationExpiry(reconciliation)
 				? UNCLAIMED_VERIFICATION_EXPIRY
-				: IMPLEMENTATION_BLOCKERS[decision.reason],
+				: decision.reason === 'review-required' &&
+					  reconciliation?.heads?.length &&
+					  reconciliation.heads.every((head) => head.merged)
+					? 'GitHub merge confirmed. Assign independent review for the merged changes.'
+					: IMPLEMENTATION_BLOCKERS[decision.reason],
 			stage: decision.stage,
 			alert: describeBlockerAlert(reconciliation?.blockerAlert),
 		}
@@ -499,5 +516,40 @@ export function describeBoardTask(
 			alert: delivery.alert,
 		})
 	}
-	return { ...stage, status, lastUpdatedAtMs: updatedAt > 0 ? updatedAt : null, delivery, attention }
+	const claimLatencyMs = automaticDelivery?.claimLatencyMs ?? reconciliation?.claimLatencyMs
+	const recoveryAttempts =
+		automaticDelivery?.recoveryAttempts ??
+		(reconciliation?.inspectionAttempts === undefined
+			? undefined
+			: Math.max(0, reconciliation.inspectionAttempts - 1))
+	const routes = reconciliation?.alertRoutes ?? automaticDelivery?.alertRoutes
+	const alertIssues = { failed: 0, unavailable: 0, unconfirmed: 0 }
+	// Count affected routes, including reminders. An alert without a configured route is expected to be unavailable.
+	for (const { alert } of attention) {
+		if (!alert) continue
+		for (const receipt of [alert, alert.reminder]) {
+			if (!receipt) continue
+			for (const [state, configured] of [
+				[receipt.slack, alert.slackRoute === 'specific' || alert.slackRoute === 'standing'],
+				[receipt.origin, Boolean(routes?.origin)],
+			] as const) {
+				if (state === 'failed') alertIssues.failed++
+				else if (state === 'unknown') alertIssues.unconfirmed++
+				else if (state === 'unavailable' && configured) alertIssues.unavailable++
+			}
+		}
+	}
+	const hasAlertIssues = Object.values(alertIssues).some((count) => count > 0)
+	const deliveryMetrics: BoardDeliveryMetrics | undefined =
+		claimLatencyMs !== undefined || recoveryAttempts !== undefined || hasAlertIssues
+			? { claimLatencyMs, recoveryAttempts, alertIssues: hasAlertIssues ? alertIssues : undefined }
+			: undefined
+	return {
+		...stage,
+		status,
+		lastUpdatedAtMs: updatedAt > 0 ? updatedAt : null,
+		delivery,
+		attention,
+		deliveryMetrics,
+	}
 }

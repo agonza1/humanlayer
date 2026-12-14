@@ -1,6 +1,6 @@
 import { useRef } from 'react'
 import { useMountEffect } from '../../hooks/use-mount-effect'
-import { boardDeliveryLabel, boardIdleBackground, boardStatusLabel, formatBoardUpdateTime } from '../../lib/task-board'
+import { boardDeliveryLabel, boardDeliveryMetricsLabel, boardIdleBackground, boardStatusLabel, formatBoardUpdateTime } from '../../lib/task-board'
 import { BoardCardAttention } from '../board-card-attention'
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from '../context-menu'
 import { SessionLabelBadge } from '../session-label-badge'
@@ -128,6 +128,7 @@ function KanbanCardContent({ card, nowMs }: { card: KanbanCardModel; nowMs: numb
   const owners = card.owners && card.owners.length > 0 ? card.owners : [{ initials: card.ownerInitials, avatarUrl: card.ownerAvatarUrl }]
   const updated = card.updatedAtMs === undefined ? null : formatBoardUpdateTime(card.updatedAtMs, nowMs)
   const status = card.status ?? (card.isDraft ? 'draft' : 'not_started')
+  const metrics = boardDeliveryMetricsLabel(card.deliveryMetrics)
   const attention = card.attention?.[0]
   const delivery = card.delivery?.status === 'blocked' && attention && attention.kind !== 'blocked' ? null : card.delivery
 
@@ -189,6 +190,7 @@ function KanbanCardContent({ card, nowMs }: { card: KanbanCardModel; nowMs: numb
           </time>
         )}
       </div>
+      {metrics && <span className="block break-words text-xs text-muted-foreground">{metrics}</span>}
       <BoardCardAttention item={attention} delivery={card.delivery} nowMs={nowMs} />
     </div>
   )

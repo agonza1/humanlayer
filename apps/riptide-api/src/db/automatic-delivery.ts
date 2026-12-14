@@ -407,6 +407,8 @@ async function reserveDeliveryAction(
 		manualMergeDecisionId,
 		githubCheckRetry,
 	}
+	// Passive GitHub observations follow a polling interval, so they do not measure worker wait.
+	if (kind !== 'observe') delivery.claimLatencyMs = Math.max(0, now - delivery.managedAt)
 	// Also advances the persisted fairness timestamp when no managed session is live.
 	delivery.managedAt = now
 	delivery.lease = lease
@@ -479,6 +481,10 @@ async function optionalManualMergeReview(
 		heads.some((head) => !head.merged || head.draft !== false)
 	)
 		return null
+	return (await hasPendingDeliveryApproval(tx, task, context.history)) ? null : review
+}
+
+async function hasPendingDeliveryApproval(tx: Tx, task: Task, history: Session[]) {
 	const [pendingApproval] = await tx
 		.select({ id: approvals.id })
 		.from(approvals)
@@ -487,13 +493,13 @@ async function optionalManualMergeReview(
 				eq(approvals.organization_id, task.organization_id),
 				inArray(
 					approvals.session_id,
-					context.history.map((session) => session.id),
+					history.map((session) => session.id),
 				),
 				eq(approvals.status, 'pending'),
 			),
 		)
 		.limit(1)
-	return pendingApproval ? null : review
+	return pendingApproval !== undefined
 }
 
 export async function requestManualMergeDecision(
@@ -1039,6 +1045,34 @@ export async function completeTaskDelivery(
 						(old) => sameTarget(old, head) && (old.merged !== head.merged || old.draft !== head.draft),
 					),
 				))
+		const reviewed = delivery.reviews.at(-1)
+		if (
+			confirmed &&
+			reviewed &&
+			reviewed.sessionId !== source.id &&
+			deliveryReviewVerdict(reviewed) === 'clean' &&
+			(delivery.mode !== 'merge' || reviewed.automaticMergeAllowed) &&
+			!reviewed.optionalTestGaps &&
+			!reviewed.githubCheckBlockers &&
+			sameDeliveryHeads(delivery.heads, heads) &&
+			sameDeliveryHeads(reviewed.heads, heads) &&
+			heads.every((head) => head.merged && head.draft === false) &&
+			context.revision === delivery.workRevision &&
+			source.status === 'ready_for_input' &&
+			source.host_id === delivery.hostId &&
+			!context.history.some((session) => session.status === 'lost' || session.status === 'interrupted') &&
+			!delivery.manualMergeCompletion &&
+			!activeTaskAttention(task) &&
+			!(await hasPendingDeliveryApproval(tx, task, context.history))
+		) {
+			// A fresh GitHub read proved the independently reviewed heads were already merged.
+			delivery.heads = heads
+			delivery.attention = null
+			delivery.phase = 'archived'
+			await archiveTaskRows(tx, task.id, task.organization_id, true, true)
+			await saveDelivery(tx, task, delivery)
+			return true
+		}
 		const recoverPublication =
 			confirmed &&
 			lease.canRecoverMergedPublication === true &&

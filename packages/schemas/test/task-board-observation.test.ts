@@ -232,3 +232,24 @@ it('reports the due date and current assigned host heartbeat until the follow-up
 	).toEqual({ id: 'approved-host', status: 'unknown' })
 	expect(describeBoardTask(task, [], [host], now).attention[0]?.followUpHost).toBeUndefined()
 })
+
+it('projects measured wait, recovery count and problems with configured alert routes', () => {
+	const current = delivery([mergedHead])
+	current.claimLatencyMs = 3_250
+	current.blockerAlert = {
+		...blockerAlert,
+		slack: { status: 'unavailable' },
+		reminder: {
+			id: '00000000-0000-4000-8000-000000000003',
+			reservedAt: 42,
+			slack: { status: 'failed' },
+			origin: { status: 'unknown' },
+		},
+	}
+	expect(describeBoardTask({ automatic_delivery: current }, [idle]).deliveryMetrics).toEqual({
+		claimLatencyMs: 3_250,
+		recoveryAttempts: 1,
+		alertIssues: { failed: 1, unavailable: 1, unconfirmed: 1 },
+	})
+	expect(describeBoardTask({}, [idle]).deliveryMetrics).toBeUndefined()
+})

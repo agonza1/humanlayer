@@ -58,6 +58,8 @@ export const ImplementationReconciliationSchema = z.object({
 	wakeAt: z.number().optional(),
 	observeAfter: z.number().optional(),
 	revision: z.string().optional(),
+	claimLatencyMs: z.number().int().nonnegative().optional(),
+	verificationQueuedAt: z.number().int().nonnegative().optional(),
 	inspectionAttempts: z.number().int().min(0).max(2).optional(),
 	unclaimedSlackRetried: z.boolean().optional(),
 	heads: z.array(DeliveryHeadSchema).max(10).optional(),

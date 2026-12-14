@@ -1,4 +1,4 @@
-import type { BoardAttention, BoardDelivery, BoardStatus } from '@humanlayer/schemas/task-board'
+import type { BoardAttention, BoardDelivery, BoardDeliveryMetrics, BoardStatus } from '@humanlayer/schemas/task-board'
 
 import { SESSION_STATUS_LABELS } from './session-status-labels'
 
@@ -95,4 +95,24 @@ export function formatBoardUpdateTime(updatedAtMs: number, nowMs: number) {
 		label = updatedAt.getFullYear() === new Date(nowMs).getFullYear() ? DATE_AND_TIME.format(updatedAt) : full
 	}
 	return { label, full, dateTime: updatedAt.toISOString() }
+}
+
+
+export function boardDeliveryMetricsLabel(metrics: BoardDeliveryMetrics | undefined) {
+	if (!metrics) return null
+	const { claimLatencyMs, recoveryAttempts, alertIssues } = metrics
+	const labels: string[] = []
+	if (claimLatencyMs !== undefined) {
+		const seconds = Math.floor(claimLatencyMs / 1000)
+		const duration = seconds < 1 ? '<1s' : seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+		labels.push(`Claim wait ${duration}`)
+	}
+	if (recoveryAttempts !== undefined)
+		labels.push(recoveryAttempts === 0 ? 'No recovery attempts' : `${recoveryAttempts} recovery attempt${recoveryAttempts === 1 ? '' : 's'}`)
+	if (alertIssues) {
+		if (alertIssues.failed) labels.push(`${alertIssues.failed} alert route${alertIssues.failed === 1 ? '' : 's'} failed`)
+		if (alertIssues.unavailable) labels.push(`${alertIssues.unavailable} alert route${alertIssues.unavailable === 1 ? '' : 's'} unavailable`)
+		if (alertIssues.unconfirmed) labels.push(`${alertIssues.unconfirmed} alert route${alertIssues.unconfirmed === 1 ? '' : 's'} unconfirmed`)
+	}
+	return labels.length ? labels.join(' · ') : null
 }
