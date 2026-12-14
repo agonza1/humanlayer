@@ -39,6 +39,9 @@ export const IMPLEMENTATION_BLOCKERS = {
 
 export type ImplementationBlocker = keyof typeof IMPLEMENTATION_BLOCKERS
 
+export const UNCLAIMED_VERIFICATION_EXPIRY =
+	'No worker claimed pull request verification before its deadline. Check that the implementation host is connected and can pick up verification.'
+
 const ReasonSchema = z.enum(Object.keys(IMPLEMENTATION_BLOCKERS) as [ImplementationBlocker, ...ImplementationBlocker[]])
 const StageSchema = z.enum(['implementation', 'in-review'])
 
@@ -56,6 +59,7 @@ export const ImplementationReconciliationSchema = z.object({
 	observeAfter: z.number().optional(),
 	revision: z.string().optional(),
 	inspectionAttempts: z.number().int().min(0).max(2).optional(),
+	unclaimedSlackRetried: z.boolean().optional(),
 	heads: z.array(DeliveryHeadSchema).max(10).optional(),
 	lease: z
 		.object({ id: z.uuid(), hostId: z.string(), expiresAt: z.number(), kind: z.literal('observe').optional() })
@@ -65,6 +69,14 @@ export const ImplementationReconciliationSchema = z.object({
 })
 
 export type ImplementationReconciliation = z.infer<typeof ImplementationReconciliationSchema>
+
+export function isUnclaimedVerificationExpiry(state: ImplementationReconciliation | null) {
+	return (
+		state?.decision?.status === 'blocked' &&
+		state.decision.reason === 'verification-expired' &&
+		state.inspectionAttempts === 0
+	)
+}
 
 export function decodeImplementationReconciliation(value: unknown): ImplementationReconciliation | null {
 	return decodeJsonColumn(ImplementationReconciliationSchema, value)

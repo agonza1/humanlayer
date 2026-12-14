@@ -24,6 +24,7 @@ import {
 } from '@humanlayer/schemas/zod/automatic-delivery'
 import {
 	decodeImplementationReconciliation,
+	isUnclaimedVerificationExpiry,
 	type ImplementationBlocker,
 	type ImplementationReconciliation,
 } from '@humanlayer/schemas/zod/implementation-reconciliation'
@@ -125,6 +126,12 @@ async function setDecision(
 	})
 }
 
+export async function reopenBlockedVerification(tx: DeliveryTransaction, task: Task) {
+	const current = readTaskReconciliation(task)
+	if (current.decision?.status === 'blocked' && INSPECTION_BLOCKERS.has(current.decision.reason))
+		await setDecision(tx, task, current, null)
+}
+
 export async function readImplementationSessions(tx: DeliveryTransaction, task: Task) {
 	return tx
 		.select()
@@ -140,7 +147,7 @@ export async function readImplementationSessions(tx: DeliveryTransaction, task: 
 		.for('no key update')
 }
 
-function implementationSource(history: Session[]) {
+export function implementationSource(history: Session[]) {
 	const started = history.filter((row) => row.status !== 'draft')
 	const column = getBoardColumn(
 		started.map((row) => ({ ...row, labels: sessionLabels(row), last_activity_at: row.created_at })),
@@ -467,12 +474,38 @@ export async function reconcileImplementation(
 	const revision = await inspectionRevision(tx, task, history, targets)
 	const matching = current.revision === revision
 	if (matching && current.heads?.length) return null
+	const unclaimedDeadline =
+		matching && current.decision?.status === 'verifying' && !current.lease && !current.inspectionAttempts
+			? current.decision.deadlineAt
+			: undefined
+	if (unclaimedDeadline !== undefined && unclaimedDeadline <= now) {
+		await setDecision(tx, task, current, block('verification-expired'), { revision, inspectionAttempts: 0 })
+		return null
+	}
+	const expiredUnclaimed = matching && isUnclaimedVerificationExpiry(current)
+	// Give the notifier time to settle the expiry alert before a late worker clears the blocker.
+	const recoverUnclaimed =
+		expiredUnclaimed &&
+		online &&
+		options.hostId === source.host_id &&
+		current.blockerAlert &&
+		current.wakeAt === undefined
+	if (expiredUnclaimed && !recoverUnclaimed) return null
 	if (!online) {
-		await setDecision(tx, task, current, block('host-unavailable'), { revision })
+		if (unclaimedDeadline !== undefined) {
+			await saveTaskReconciliation(tx, task, { ...current, wakeAt: unclaimedDeadline })
+		} else {
+			await setDecision(tx, task, current, block('host-unavailable'), { revision })
+		}
 		return null
 	}
 	const blockedDecision = current.decision
-	if (matching && blockedDecision?.status === 'blocked' && INSPECTION_BLOCKERS.has(blockedDecision.reason)) {
+	if (
+		matching &&
+		!recoverUnclaimed &&
+		blockedDecision?.status === 'blocked' &&
+		INSPECTION_BLOCKERS.has(blockedDecision.reason)
+	) {
 		// A checkout failure still forbids resuming work. Observe the tracked PR
 		// independently so a newer, clean publication can be queued for human review.
 		if (

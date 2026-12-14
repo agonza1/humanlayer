@@ -9,7 +9,12 @@ import {
 } from './zod/automatic-delivery'
 import { decodeJsonColumn } from './zod/decode-json-column'
 import { getHostStatus, type HostHeartbeat } from './zod/host/heartbeat'
-import { decodeImplementationReconciliation, IMPLEMENTATION_BLOCKERS } from './zod/implementation-reconciliation'
+import {
+	decodeImplementationReconciliation,
+	IMPLEMENTATION_BLOCKERS,
+	isUnclaimedVerificationExpiry,
+	UNCLAIMED_VERIFICATION_EXPIRY,
+} from './zod/implementation-reconciliation'
 import { decodeTaskAttention, type TaskAttention } from './zod/task-attention'
 
 export const BOARD_COLUMNS = [
@@ -411,7 +416,9 @@ export function describeBoardTask(
 	) {
 		delivery = {
 			status: 'blocked',
-			reason: IMPLEMENTATION_BLOCKERS[decision.reason],
+			reason: isUnclaimedVerificationExpiry(reconciliation)
+				? UNCLAIMED_VERIFICATION_EXPIRY
+				: IMPLEMENTATION_BLOCKERS[decision.reason],
 			stage: decision.stage,
 			alert: describeBlockerAlert(reconciliation?.blockerAlert),
 		}

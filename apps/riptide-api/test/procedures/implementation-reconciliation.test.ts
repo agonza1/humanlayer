@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -35,6 +36,7 @@ import {
 	reconcileImplementationTask,
 	startImplementationReconciliation,
 } from '../../src/lib/implementation-reconciliation-events'
+import { clearTaskAttentionProcedure, setTaskAttentionProcedure } from '../../src/orpc/api/tasks/attention'
 import { configureDeliveryAlertsProcedure } from '../../src/orpc/api/tasks/delivery'
 import { claimDeliveryProcedure, completeDeliveryProcedure } from '../../src/orpc/daemon/delivery'
 import { createMockApiAuth, createMockApiContext, createMockDaemonAuth, createMockDaemonContext } from '../mocks'
@@ -347,6 +349,58 @@ describe('Implementation reconciliation', () => {
 		}
 	})
 
+	it('wakes and verifies the same implementation when its owner clears an attention blocker', async () => {
+		const { db, databaseName } = testDb
+		const f = await fixture()
+		const opts = {
+			context: createMockApiContext({
+				auth: createMockApiAuth({ organizationId, userId: ownerId }),
+				services: { db, dbReadReplica: db, effectRuntime: runtime },
+			}),
+		}
+		const { attention } = await call(
+			setTaskAttentionProcedure,
+			{
+				taskId: f.taskId,
+				expected: null,
+				attention: {
+					kind: 'owner_input',
+					reason: 'The release account needs confirmation.',
+					responsible: 'Task owner',
+					nextAction: 'Confirm the release account.',
+				},
+			},
+			opts,
+		)
+		assert.ok(attention)
+		await f.plan()
+		const before = await f.claim()
+		expect(before?.kind).toBe('inspect')
+		await f.complete(before!.leaseId, { error: 'No matching PR', inspectionIssue: 'pr-ambiguous' })
+		expect((await f.state()).decision).toMatchObject({ status: 'blocked', reason: 'pr-ambiguous' })
+
+		const listener = postgres(formatPostgresDatabaseUrl(getExternalTestServicesConfig(), databaseName))
+		const stop = await startImplementationReconciliation(db, runtime, listener.listen)
+		try {
+			const { attention: cleared } = await call(
+				clearTaskAttentionProcedure,
+				{ taskId: f.taskId, id: attention.id, revision: attention.revision },
+				opts,
+			)
+			await expect.poll(async () => (await f.state()).decision?.status).toBe('verifying')
+			assert.ok(cleared)
+			expect((await f.read()).updated_at).toBe(BigInt(cleared.updatedAt))
+			const after = await f.claim()
+			expect(after).toMatchObject({ taskId: f.taskId, kind: 'inspect' })
+			expect(after?.leaseId).not.toBe(before?.leaseId)
+			expect(await f.complete(after!.leaseId)).toMatchObject({ accepted: true })
+			expect(await f.history()).toHaveLength(1)
+		} finally {
+			await stop()
+			await listener.end()
+		}
+	})
+
 	it('clears decisions and wakes whose last session disappeared while the API observer was disconnected', async () => {
 		const { db, databaseName } = testDb
 		const live = await fixture({ status: 'running' })
@@ -430,13 +484,14 @@ describe('Implementation reconciliation', () => {
 		const standingProjectId = uuidv7()
 		const routeId = uuidv7()
 		const appOrigin = 'http://127.0.0.1:51969'
+		const [sourceProject] = await db.select().from(projects).where(eq(projects.id, projectId))
 		await db.insert(projects).values({
 			id: standingProjectId,
 			name: 'Standing route fixture',
 			organization_id: organizationId,
 			created_by: ownerId,
 			resource_owner_user_id: ownerId,
-			repositories: [],
+			repositories: sourceProject!.repositories,
 		})
 		const eligible = { projectId: standingProjectId, off: true, untracked: true }
 		const legacy = await fixture(eligible)
@@ -485,9 +540,11 @@ describe('Implementation reconciliation', () => {
 			writeFileSync(
 				script,
 				[
-					"import { appendFileSync, readFileSync } from 'node:fs';",
+					"import { appendFileSync, existsSync, readFileSync } from 'node:fs';",
 					"const message = JSON.parse(readFileSync(0, 'utf8'));",
+					"const previous = existsSync(process.argv[2]) ? readFileSync(process.argv[2], 'utf8') : '';",
 					"appendFileSync(process.argv[2], JSON.stringify(message) + '\\n');",
+					"if (message.blocker === 'verification-expired' && !previous.includes(message.alertId)) { console.log(JSON.stringify({ status: 'unavailable' })); process.exit(0); }",
 					'const { schemaVersion, routeId, projectId, taskId, alertId, teamId, channelId, botUserId } = message;',
 					"console.log(JSON.stringify({ status: 'delivered', schemaVersion, routeId, projectId, taskId, alertId, teamId, channelId, botUserId, messageTs: '1710000000.000001' }));",
 				].join('\n'),
@@ -569,6 +626,68 @@ describe('Implementation reconciliation', () => {
 				.from(conversationEvents)
 				.where(eq(conversationEvents.session_id, legacy.sessionId))
 			expect(events.filter((event) => event.content?.includes('delivery_blocker'))).toHaveLength(1)
+
+			const unclaimed = await fixture({ projectId: standingProjectId, off: true })
+			await unclaimed.plan()
+			const verifying = await unclaimed.state()
+			expect(verifying.decision).toMatchObject({ status: 'verifying', hostId: unclaimed.hostId })
+			const deadlineAt = Date.now() + 5_000
+			await unclaimed.locked((tx, task) =>
+				saveTaskReconciliation(tx, task, {
+					...verifying,
+					decision: { status: 'verifying', hostId: unclaimed.hostId, deadlineAt },
+					wakeAt: deadlineAt,
+				}),
+			)
+			await db.update(onlineHosts).set({ status: 'offline' }).where(eq(onlineHosts.host_id, unclaimed.hostId))
+			await unclaimed.plan()
+			expect((await unclaimed.state()).decision?.status).toBe('verifying')
+			const disconnected = await unclaimed.state()
+			const elapsed = Date.now() - 1
+			await unclaimed.locked((tx, task) =>
+				saveTaskReconciliation(tx, task, {
+					...disconnected,
+					decision: { status: 'verifying', hostId: unclaimed.hostId, deadlineAt: elapsed },
+					wakeAt: elapsed,
+				}),
+			)
+			await catchUpImplementationTasks(db, runtime, { scope: 'deadline', cutoff: Date.now() })
+			const expired = await unclaimed.state()
+			expect(expired).toMatchObject({
+				decision: { status: 'blocked', reason: 'verification-expired' },
+				inspectionAttempts: 0,
+				wakeAt: expect.any(Number),
+				blockerAlert: { slack: { status: 'unavailable' }, origin: { status: 'delivered' } },
+			})
+			expect(await unclaimed.board()).toMatchObject({
+				delivery: { reason: expect.stringContaining('No worker claimed') },
+			})
+			await db.update(onlineHosts).set({ status: 'online' }).where(eq(onlineHosts.host_id, unclaimed.hostId))
+			expect(await unclaimed.claim()).toBeNull()
+			await unclaimed.locked((tx, task) =>
+				saveTaskReconciliation(tx, task, { ...expired, wakeAt: Date.now() - 1 }),
+			)
+			await catchUpImplementationTasks(db, runtime, { scope: 'deadline', cutoff: Date.now() })
+			await unclaimed.plan()
+			expect((await unclaimed.state()).blockerAlert).toMatchObject({
+				id: expired.blockerAlert?.id,
+				slack: { status: 'delivered' },
+				origin: expired.blockerAlert?.origin,
+			})
+			const expiryPosts = readFileSync(requests, 'utf8')
+				.trim()
+				.split('\n')
+				.map((line) => JSON.parse(line))
+				.filter((post) => post.taskId === unclaimed.taskId)
+			expect(expiryPosts).toHaveLength(2)
+			for (const post of expiryPosts)
+				expect(post).toMatchObject({
+					alertId: expired.blockerAlert?.id,
+					blocker: 'verification-expired',
+					guidance: expect.stringContaining('No worker claimed'),
+				})
+			expect(await unclaimed.claim()).toMatchObject({ taskId: unclaimed.taskId, kind: 'inspect' })
+			expect(await unclaimed.history()).toHaveLength(1)
 		} finally {
 			vi.unstubAllEnvs()
 			rmSync(directory, { recursive: true, force: true })

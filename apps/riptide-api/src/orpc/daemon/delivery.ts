@@ -85,6 +85,11 @@ export const claimDeliveryProcedure = daemonBase.delivery.claim
 								sql`${tasks.implementation_reconciliation} -> 'decision' ->> 'status' = 'verifying'`,
 								sql`${tasks.implementation_reconciliation} -> 'decision' ->> 'hostId' = ${hostId}`,
 							),
+							and(
+								sql`${tasks.implementation_reconciliation} #>> '{decision,reason}' = 'verification-expired'`,
+								sql`${tasks.implementation_reconciliation} ->> 'inspectionAttempts' = '0'`,
+								sql`${tasks.implementation_reconciliation} ->> 'wakeAt' is null`,
+							),
 							input.supportsObservation
 								? and(
 										sql`${tasks.implementation_reconciliation} -> 'decision' ->> 'status' = 'blocked'`,
