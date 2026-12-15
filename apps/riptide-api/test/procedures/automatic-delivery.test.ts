@@ -1064,16 +1064,37 @@ describe('Persisted automatic delivery', () => {
 		}
 	}
 
-	it.each(['exact', 'changed head', 'changed evidence', 'approval arrives', 'collaborator', 'wrong head'] as const)(
+	it.each([
+		'exact',
+		'changed head',
+		'changed evidence',
+		'approval arrives',
+		'collaborator',
+		'wrong head',
+		'checkpoint reconciled',
+		'checkpoint evidence absent',
+		'checkpoint evidence changed',
+		'checkpoint task changes',
+		'checkpoint evidence missing prior head',
+		'checkpoint evidence written by collaborator',
+		'checkpoint approval arrives',
+		'checkpoint with automatic merge',
+	] as const)(
 		'uses fresh merged evidence for a review submitted without a running review session (%s)',
 		async (scenario) => {
-			const f = await fixture('pr-only', uuidv7())
+			const reconcileCheckpoint = scenario.startsWith('checkpoint ')
+			const f = await fixture(scenario === 'checkpoint with automatic merge' ? 'merge' : 'pr-only', uuidv7())
 			await f.reachReview()
 			expect(await f.review()).toBe(true)
 			await f.idle()
 			const before = await f.state()
 			const merged = { ...before.heads[0]!, sha: 'c'.repeat(40), merged: true, draft: false }
-			const previousReview = { ...before.reviews[0]!, verdict: 'repair' as const }
+			const previousReview = {
+				...before.reviews[0]!,
+				verdict: 'repair' as const,
+				humanCheckpointsSatisfied: !reconcileCheckpoint,
+				automaticMergeAllowed: scenario === 'checkpoint with automatic merge',
+			}
 			await db
 				.update(tasks)
 				.set({
@@ -1087,6 +1108,7 @@ describe('Persisted automatic delivery', () => {
 						reviews: [previousReview],
 						attentionObservation: { checkedAt: Date.now() - 1_000, heads: [merged] },
 					},
+					...(reconcileCheckpoint ? { ticket_description: 'Verified delivery at the new head.' } : {}),
 				})
 				.where(eq(tasks.id, f.taskId))
 			const [evidence] = await db
@@ -1101,11 +1123,31 @@ describe('Persisted automatic delivery', () => {
 					content_hash: 'fixture',
 				})
 				.returning()
+			const [checkpointEvidence] = reconcileCheckpoint
+				? await db
+						.insert(artifacts)
+						.values({
+							task_id: f.taskId,
+							organization_id: organizationId,
+							resource_owner_user_id: 'owner',
+							created_by:
+								scenario === 'checkpoint evidence written by collaborator' ? 'collaborator' : 'owner',
+							file_name: 'owner-decision.md',
+							content:
+								scenario === 'checkpoint evidence missing prior head'
+									? merged.sha
+									: `Owner confirms main-only delivery from ${previousReview.heads[0]!.sha} to ${merged.sha}`,
+							content_hash: 'fixture',
+						})
+						.returning()
+				: []
 			const input = {
 				taskId: f.taskId,
 				review: {
 					requestId: uuidv7(),
 					artifactId: evidence!.id,
+					checkpointEvidenceArtifactId:
+						scenario === 'checkpoint evidence absent' ? undefined : checkpointEvidence?.id,
 					heads: [scenario === 'wrong head' ? { ...merged, sha: 'b'.repeat(40) } : merged],
 					humanCheckpointsSatisfied: true as const,
 				},
@@ -1120,7 +1162,14 @@ describe('Persisted automatic delivery', () => {
 						services: { db, dbReadReplica: db },
 					}),
 				})
-			if (scenario === 'collaborator' || scenario === 'wrong head') {
+			if (
+				scenario === 'collaborator' ||
+				scenario === 'wrong head' ||
+				scenario === 'checkpoint evidence absent' ||
+				scenario === 'checkpoint evidence missing prior head' ||
+				scenario === 'checkpoint evidence written by collaborator' ||
+				scenario === 'checkpoint with automatic merge'
+			) {
 				await expect(submit()).rejects.toMatchObject({
 					code: scenario === 'collaborator' ? 'FORBIDDEN' : 'CONFLICT',
 				})
@@ -1131,12 +1180,30 @@ describe('Persisted automatic delivery', () => {
 			expect((await f.state()).phase).toBe('attention')
 			const observation = await f.claim(true)
 			expect(observation?.kind).toBe('observe')
+			if (scenario === 'checkpoint task changes') {
+				await db
+					.update(tasks)
+					.set({ ticket_description: 'New work after review submission.' })
+					.where(eq(tasks.id, f.taskId))
+				expect(await f.complete(observation!.leaseId, [merged])).toBe(false)
+				expect(await f.claim(true)).toBeNull()
+				expect(await f.state()).toMatchObject({
+					phase: 'attention',
+					postMergeReview: { status: 'rejected' },
+				})
+				return
+			}
 			if (scenario === 'changed evidence')
 				await db
 					.update(artifacts)
 					.set({ content: 'Edited evidence for ' + merged.sha })
 					.where(eq(artifacts.id, evidence!.id))
-			if (scenario === 'approval arrives')
+			if (scenario === 'checkpoint evidence changed')
+				await db
+					.update(artifacts)
+					.set({ content: `Edited owner decision for ${previousReview.heads[0]!.sha} and ${merged.sha}` })
+					.where(eq(artifacts.id, checkpointEvidence!.id))
+			if (scenario === 'approval arrives' || scenario === 'checkpoint approval arrives')
 				await db.insert(approvals).values({
 					task_id: f.taskId,
 					session_id: f.source.id,
@@ -1151,7 +1218,7 @@ describe('Persisted automatic delivery', () => {
 					scenario === 'changed head' ? { ...merged, sha: 'd'.repeat(40) } : merged,
 				]),
 			).toBe(true)
-			const completed = scenario === 'exact'
+			const completed = scenario === 'exact' || scenario === 'checkpoint reconciled'
 			const after = await f.state()
 			expect(after).toMatchObject({
 				phase: completed ? 'archived' : 'attention',
@@ -1160,6 +1227,12 @@ describe('Persisted automatic delivery', () => {
 				reviews: [previousReview],
 				postMergeReview: { status: completed ? 'completed' : 'rejected' },
 			})
+			if (reconcileCheckpoint)
+				expect(after.postMergeReview).toMatchObject({
+					checkpointEvidenceArtifactId: checkpointEvidence!.id,
+					checkpointEvidenceDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+					checkpointWorkRevisionDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+				})
 			const [row] = await db.select().from(tasks).where(eq(tasks.id, f.taskId))
 			expect(row?.archived).toBe(completed)
 			if (completed)
