@@ -18,8 +18,9 @@ function evidenceName(task: string) {
 	return `humanlayer-verification-${createHash('sha256').update(task).digest('hex').slice(0, 16)}.json`
 }
 
-/** One lane per task checkout, shared by parent and child agents; ordinary tools bypass it. */
-export async function serialVerification<T>(key: string, signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+/** Share one verification lane across admitted tasks. Ordinary tools bypass the queue. */
+export async function serialVerification<T>(checkout: string, signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+	const key = process.env.HUMANLAYER_PARALLEL_ADMISSION === '1' ? 'daemon' : checkout
 	const previous = queues.get(key) ?? Promise.resolve()
 	let release = () => {}
 	const tail = new Promise<void>((resolve) => {

@@ -37,6 +37,7 @@ export const UpdateSessionInputSchema = z
 		runClaim: RunAttempt.extend({
 			status: z.enum(['ready_for_launch', 'waiting_for_workspace', 'resuming']),
 			capacity: z.number().int().min(0).max(3),
+			writerCapacity: z.number().int().min(1).max(3).optional(),
 			worktrees: z.array(z.object({ sessionId: z.uuid(), path: z.string(), branch: z.string() })).max(3),
 		}).optional(),
 		// Acknowledge an interrupt or release a claim that never reached an executor.

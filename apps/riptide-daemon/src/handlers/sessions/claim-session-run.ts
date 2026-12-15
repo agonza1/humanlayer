@@ -9,6 +9,7 @@ import { SESSION_RUN_OCCUPIED_STATUSES } from '@humanlayer/riptide-api-contract/
 
 import type { DaemonServices } from '@/agents/claudecode/types'
 import type { SessionChangeMessage } from '@/collections/types'
+import { sessionCapacity } from '@/lib/memory-pressure'
 import { storageAdmission } from '@/lib/storage-pressure'
 import logger from '@/logger'
 
@@ -76,7 +77,7 @@ export async function claimSessionRun(input: {
 		)
 			return
 		const storage = storageRoot ? storageAdmission(storageRoot) : undefined
-		const capacity = storage?.blocked ? 0 : storage?.constrained ? 1 : 3
+		const capacity = await sessionCapacity(storage)
 		const peers =
 			capacity > 1
 				? services.collections.sessions.toArray
@@ -91,6 +92,7 @@ export async function claimSessionRun(input: {
 				status,
 				...attempt,
 				capacity,
+				writerCapacity: capacity || 1,
 				worktrees: proofs.filter((proof) => proof !== undefined),
 			},
 		})
@@ -129,7 +131,10 @@ export async function claimSessionRun(input: {
 		}
 		// A mixed-version API can omit the admission result. Never execute without a claim.
 		if (!result.runClaim || result.runClaim === 'started') return
-		const reason = storage?.blocked ? `storage-${storage.blocked}` : result.runClaim
+		let reason: string = result.runClaim
+		if (storage?.blocked) reason = `storage-${storage.blocked}`
+		else if (reason === 'worker-limit' && capacity < 3)
+			reason = storage?.constrained ? 'storage-constrained' : `memory-limit-${capacity}`
 		if (reason !== lastWait) {
 			logger.info({ sessionId: session.id, taskId: session.task_id, reason }, 'Session run waiting for admission')
 			lastWait = reason
