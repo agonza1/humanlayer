@@ -88,6 +88,11 @@ describe('Persisted automatic delivery', () => {
 	const hostId = uuidv7()
 	const target = { repository: 'test/delivery', branch: 'feature', base: 'main', directory: '/tmp/delivery' }
 	const head = { ...target, number: 12, sha: 'a'.repeat(40), merged: false }
+	const prHandoff = [
+		'### Next steps',
+		'To create a PR, use the button below, or create a new session with the following command:',
+		'```\n/rpi:describe-pr\n```',
+	].join('\n\n')
 	beforeAll(async () => {
 		const testDb = await createTestDb('automatic_delivery')
 		db = testDb.db
@@ -157,6 +162,18 @@ describe('Persisted automatic delivery', () => {
 		}
 		await db.update(tasks).set({ automatic_delivery: delivery }).where(eq(tasks.id, task!.id))
 		const taskId = task!.id
+		const report = (content: string, role: 'assistant' | 'user' = 'assistant', createdAt = Date.now()) =>
+			db.insert(conversationEvents).values({
+				organization_id: organizationId,
+				task_id: taskId,
+				session_id: source!.id,
+				resource_owner_user_id: 'owner',
+				event_type: 'message',
+				role,
+				content,
+				created_at: BigInt(createdAt),
+			})
+		await report(prHandoff, 'assistant', Date.now() - 10_000)
 		const locked = <A>(
 			fn: (tx: Parameters<typeof claimTaskDelivery>[0], row: typeof tasks.$inferSelect) => Promise<A>,
 		) => db.transaction(async (tx) => fn(tx, (await lockDeliveryTask(tx, taskId, organizationId))!))
@@ -201,7 +218,7 @@ describe('Persisted automatic delivery', () => {
 				}),
 			)
 		}
-		return { taskId, source: source!, locked, claim, state, idle, complete, reachReview, review }
+		return { taskId, report, source: source!, locked, claim, state, idle, complete, reachReview, review }
 	}
 
 	async function continueOutline(f: Awaited<ReturnType<typeof fixture>>, workspace = target) {
@@ -655,6 +672,29 @@ describe('Persisted automatic delivery', () => {
 		const history = await db.select().from(sessions).where(eq(sessions.task_id, f.taskId))
 		expect(history.some(({ title }) => title?.startsWith('delivery pr:'))).toBe(false)
 		expect(await db.select().from(approvals).where(eq(approvals.task_id, f.taskId))).toEqual([])
+	})
+
+	it('holds a failed validation without starting delivery and resumes only after a new successful handoff', async () => {
+		const f = await fixture('pr-only', uuidv7())
+		const now = Date.now()
+		await f.report('The benchmark failed. A later run can use /rpi:describe-pr after it passes.', 'assistant', now)
+		await f.claim()
+		await f.claim()
+		expect(await f.state()).toMatchObject({
+			phase: 'attention',
+			attention: expect.stringContaining('without the Describe PR handoff'),
+			managedSessionId: null,
+			deliverySessionIds: [],
+		})
+
+		await f.report('Please rerun the benchmark.', 'user', now + 1)
+		await f.claim()
+		expect((await f.state()).deliverySessionIds).toEqual([])
+
+		await f.report('The benchmark passed and implementation was validated.\n\n' + prHandoff, 'assistant', now + 2)
+		await f.claim()
+		await f.claim()
+		expect(await f.state()).toMatchObject({ phase: 'pr', deliverySessionIds: [expect.any(String)] })
 	})
 
 	it('does not reuse an old Describe PR extraction from an outline', async () => {
@@ -2364,6 +2404,7 @@ describe('Persisted automatic delivery', () => {
 				event_type: 'message',
 				content: 'Human instruction: manual merge is required for this task.',
 			})
+			await f.report(prHandoff, 'assistant', Date.now() + 1)
 			await f.reachReview()
 			const state = await f.state()
 			const [reviewer] = await db.select().from(sessions).where(eq(sessions.id, state.managedSessionId!))
