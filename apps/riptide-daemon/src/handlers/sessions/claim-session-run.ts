@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { lstat, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
@@ -37,8 +38,8 @@ async function inspectWorktree(session: { id: string; working_directory: string 
 	return undefined
 }
 
-export function usesSessionRunAdmission() {
-	return process.env.HUMANLAYER_PARALLEL_ADMISSION === '1'
+export function usesSessionRunAdmission(agent: string | null) {
+	return agent === 'codelayer' && process.env.HUMANLAYER_PARALLEL_ADMISSION === '1'
 }
 
 /** Wait in the existing launch/continue fiber. No board task is promoted by admission. */
@@ -52,9 +53,11 @@ export async function claimSessionRun(input: {
 	if (status !== 'ready_for_launch' && status !== 'waiting_for_workspace' && status !== 'resuming') return
 	const shutdown = services.shutdown.getShutdownSignal()
 	const signal = input.signal ? AbortSignal.any([input.signal, shutdown]) : shutdown
+	// Retries of a committed request keep the same identity, competing fibers never share it.
+	const attempt = { attemptId: randomUUID(), numEvents: session.num_events }
 	const storageRoot = process.env.HUMANLAYER_STORAGE_ROOT
 	const release = (claimed: boolean) =>
-		services.orpc.sessions.update({ sessionId: session.id, runRelease: { numEvents: session.num_events, claimed } })
+		services.orpc.sessions.update({ sessionId: session.id, runRelease: { ...attempt, claimed } })
 	const hasInterrupt = (row: SessionChangeMessage['value'] | undefined) =>
 		row?.status === 'interrupt_requested' && !row.archived && row.num_events === session.num_events
 	let lastWait: string | undefined
@@ -64,7 +67,14 @@ export async function claimSessionRun(input: {
 			await release(false)
 			return
 		}
-		if (!latest || latest.archived || latest.status !== status || latest.num_events !== session.num_events) return
+		if (
+			!latest ||
+			latest.coding_agent !== 'codelayer' ||
+			latest.archived ||
+			latest.status !== status ||
+			latest.num_events !== session.num_events
+		)
+			return
 		const storage = storageRoot ? storageAdmission(storageRoot) : undefined
 		const capacity = storage?.blocked ? 0 : storage?.constrained ? 1 : 3
 		const peers =
@@ -79,7 +89,7 @@ export async function claimSessionRun(input: {
 			sessionId: session.id,
 			runClaim: {
 				status,
-				numEvents: session.num_events,
+				...attempt,
 				capacity,
 				worktrees: proofs.filter((proof) => proof !== undefined),
 			},
@@ -87,6 +97,15 @@ export async function claimSessionRun(input: {
 		const interrupted = hasInterrupt(services.collections.sessions.get(session.id))
 		if (result.runClaim === 'claimed') {
 			if (signal.aborted || interrupted) {
+				await release(true)
+				return
+			}
+			// A synced collection can lag an interrupt committed after the claim.
+			const probe = await services.orpc.sessions.update({
+				sessionId: session.id,
+				runStart: { ...attempt, probe: true },
+			})
+			if (probe.runClaim !== 'claimed' || signal.aborted) {
 				await release(true)
 				return
 			}
@@ -100,16 +119,16 @@ export async function claimSessionRun(input: {
 				},
 				'Session run claimed',
 			)
-			return latest
+			return { session: latest, attempt }
 		}
-		if (status === 'resuming' && result.runClaim && (interrupted || result.runClaim === 'stale')) {
+		if (result.runClaim && (interrupted || result.runClaim === 'stale')) {
 			// The RPC may see the interrupt before the sync collection does. The API checks the
 			// generation and only acknowledges an interrupt, never a running or launching row.
 			await release(false)
 			return
 		}
 		// A mixed-version API can omit the admission result. Never execute without a claim.
-		if (!result.runClaim || result.runClaim === 'stale') return
+		if (!result.runClaim || result.runClaim === 'started') return
 		const reason = storage?.blocked ? `storage-${storage.blocked}` : result.runClaim
 		if (reason !== lastWait) {
 			logger.info({ sessionId: session.id, taskId: session.task_id, reason }, 'Session run waiting for admission')
@@ -119,4 +138,16 @@ export async function claimSessionRun(input: {
 			if (!signal.aborted) throw error
 		})
 	}
+}
+
+/** Call only after the interrupt subscription exists. Never rely on the lagging collection for authorization. */
+export async function startAdmittedRun(
+	services: DaemonServices,
+	sessionId: string,
+	attempt: { attemptId: string; numEvents: number },
+) {
+	const response = await services.orpc.sessions.update({ sessionId, runStart: { ...attempt, probe: false } })
+	if (response.runClaim === 'started') return true
+	await services.orpc.sessions.update({ sessionId, runRelease: { ...attempt, claimed: true } })
+	return false
 }

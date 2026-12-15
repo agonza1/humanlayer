@@ -106,7 +106,7 @@ describe('daemon/sessions/update context window limit', async () => {
 	})
 
 	test('a claim waiting on the session row does not overwrite a committed interrupt', async () => {
-		const session = await createSession({ status: 'resuming', num_events: 3 })
+		const session = await createSession({ status: 'resuming', coding_agent: 'codelayer', num_events: 3 })
 		const { pendingClaim } = await db.transaction(async (tx) => {
 			// Model the interrupt procedure after it takes the row lock and before it writes.
 			const [locker] = await tx
@@ -119,7 +119,13 @@ describe('daemon/sessions/update context window limit', async () => {
 				updateSessionProcedure,
 				{
 					sessionId: session.id,
-					runClaim: { status: 'resuming', numEvents: session.num_events, capacity: 1, worktrees: [] },
+					runClaim: {
+						attemptId: randomUUID(),
+						status: 'resuming',
+						numEvents: session.num_events,
+						capacity: 1,
+						worktrees: [],
+					},
 				},
 				createDaemonContext(),
 			)
@@ -143,7 +149,7 @@ describe('daemon/sessions/update context window limit', async () => {
 		const release = (numEvents: number) =>
 			call(
 				updateSessionProcedure,
-				{ sessionId: session.id, runRelease: { numEvents, claimed: false } },
+				{ sessionId: session.id, runRelease: { attemptId: randomUUID(), numEvents, claimed: false } },
 				createDaemonContext(),
 			)
 		expect(await release(2)).toMatchObject({ success: false })
@@ -151,21 +157,186 @@ describe('daemon/sessions/update context window limit', async () => {
 		expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('interrupted')
 	})
 
-	test('releases a claimed continuation only before the executor starts', async () => {
-		const session = await createSession({ status: 'launching', num_events: 3 })
-		const release = (claimed: boolean) =>
+	test.each(['claude', 'fold'] as const)(
+		'leaves %s continuations with their original executor',
+		async (coding_agent) => {
+			const session = await createSession({ status: 'resuming', coding_agent })
+			expect(
+				await call(
+					updateSessionProcedure,
+					{
+						sessionId: session.id,
+						runClaim: {
+							attemptId: randomUUID(),
+							status: 'resuming',
+							numEvents: session.num_events,
+							capacity: 3,
+							worktrees: [],
+						},
+					},
+					createDaemonContext(),
+				),
+			).toMatchObject({ success: false, runClaim: 'stale' })
+			expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('resuming')
+		},
+	)
+
+	test.each(['ready_for_launch', 'waiting_for_workspace', 'resuming'] as const)(
+		'only the winning %s attempt can replay a lost claim response or release it',
+		async (status) => {
+			const session = await createSession({ status, coding_agent: 'codelayer', num_events: 3 })
+			const attempt = { attemptId: randomUUID(), numEvents: session.num_events }
+			const claim = (attemptId = attempt.attemptId) =>
+				call(
+					updateSessionProcedure,
+					{
+						sessionId: session.id,
+						runClaim: { ...attempt, attemptId, status, capacity: 3, worktrees: [] },
+					},
+					createDaemonContext(),
+				)
+			expect(await claim()).toMatchObject({ success: true, runClaim: 'claimed' })
+			// The first response was lost. Transport retries the same payload after commit.
+			expect(await claim()).toMatchObject({ success: true, runClaim: 'claimed' })
+			expect(await claim(randomUUID())).toMatchObject({ success: false, runClaim: 'stale' })
+			const release = (claimed: boolean, attemptId = attempt.attemptId, numEvents = attempt.numEvents) =>
+				call(
+					updateSessionProcedure,
+					{
+						sessionId: session.id,
+						runRelease: { claimed, attemptId, numEvents },
+					},
+					createDaemonContext(),
+				)
+			expect(await release(false)).toMatchObject({ success: false })
+			expect(await release(true, randomUUID())).toMatchObject({ success: false })
+			expect(await release(true, attempt.attemptId, 2)).toMatchObject({ success: false })
+			expect(await release(true)).toMatchObject({ success: true })
+			expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('interrupted')
+			expect(await claim()).toMatchObject({ success: false, runClaim: 'stale' })
+		},
+	)
+
+	test('a newer resuming event cannot replace a still-owned run', async () => {
+		const session = await createSession({ status: 'resuming', coding_agent: 'codelayer' })
+		const sessionId = session.id
+		const attempt = { attemptId: randomUUID(), numEvents: 0 }
+		const claim = (numEvents: number, attemptId = randomUUID()) =>
 			call(
 				updateSessionProcedure,
-				{ sessionId: session.id, runRelease: { numEvents: session.num_events, claimed } },
+				{ sessionId, runClaim: { attemptId, numEvents, status: 'resuming', capacity: 3, worktrees: [] } },
 				createDaemonContext(),
 			)
-		expect(await release(false)).toMatchObject({ success: false })
-		expect(await release(true)).toMatchObject({ success: true })
-		expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('interrupted')
-		await db.update(sessions).set({ status: 'running' }).where(eq(sessions.id, session.id))
-		expect(await release(true)).toMatchObject({ success: false })
-		expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('running')
+		expect(await claim(0, attempt.attemptId)).toMatchObject({ runClaim: 'claimed' })
+		expect(
+			await call(
+				updateSessionProcedure,
+				{ sessionId, runStart: { ...attempt, probe: false } },
+				createDaemonContext(),
+			),
+		).toMatchObject({ runClaim: 'started' })
+		await db.update(sessions).set({ status: 'resuming', num_events: 1 }).where(eq(sessions.id, sessionId))
+		expect(await claim(1)).toMatchObject({ runClaim: 'stale' })
+		await call(updateSessionProcedure, { sessionId, status: 'interrupted' }, createDaemonContext())
 	})
+
+	test.each(['claimed', 'started'] as const)(
+		'archive acknowledges only the matching unstarted reservation without delivering queued work (%s)',
+		async (phase) => {
+			const session = await createSession({ status: 'resuming', coding_agent: 'codelayer', num_events: 3 })
+			const attempt = { attemptId: randomUUID(), numEvents: 3 }
+			const context = createDaemonContext()
+			expect(
+				await call(
+					updateSessionProcedure,
+					{ sessionId: session.id, runClaim: { ...attempt, status: 'resuming', capacity: 3, worktrees: [] } },
+					context,
+				),
+			).toMatchObject({ runClaim: 'claimed' })
+			if (phase === 'started')
+				expect(
+					await call(
+						updateSessionProcedure,
+						{ sessionId: session.id, runStart: { ...attempt, probe: false } },
+						context,
+					),
+				).toMatchObject({ runClaim: 'started' })
+			const messageId = uuidv7()
+			await db.insert(queuedMessages).values({
+				id: messageId,
+				session_id: session.id,
+				organization_id: organizationId,
+				resource_owner_user_id: userId,
+				content: 'next prompt',
+				status: 'pending',
+				deliver_on_interrupt: true,
+			})
+			await db
+				.update(sessions)
+				.set({ archived: true, status: 'interrupt_requested' })
+				.where(eq(sessions.id, session.id))
+			const release = (attemptId = attempt.attemptId) =>
+				call(
+					updateSessionProcedure,
+					{ sessionId: session.id, runRelease: { ...attempt, attemptId, claimed: true } },
+					context,
+				)
+			expect(await release(randomUUID())).toMatchObject({ success: false })
+			expect(await release()).toMatchObject({ success: phase === 'claimed' })
+			expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]).toMatchObject({
+				status: phase === 'claimed' ? 'interrupted' : 'interrupt_requested',
+				archived: true,
+			})
+			expect((await db.select().from(queuedMessages).where(eq(queuedMessages.id, messageId)))[0]?.status).toBe(
+				'pending',
+			)
+			await db.update(sessions).set({ status: 'interrupted' }).where(eq(sessions.id, session.id))
+		},
+	)
+
+	test.each(['interrupt before probe', 'interrupt after probe', 'start'] as const)(
+		'checks the committed claim again at executor handoff (%s)',
+		async (scenario) => {
+			const session = await createSession({ status: 'resuming', coding_agent: 'codelayer', num_events: 3 })
+			const attempt = { attemptId: randomUUID(), numEvents: 3 }
+			const update = (
+				input:
+					| { runStart: { attemptId: string; numEvents: number; probe: boolean } }
+					| { runRelease: { attemptId: string; numEvents: number; claimed: boolean } },
+			) => call(updateSessionProcedure, { sessionId: session.id, ...input }, createDaemonContext())
+			const start = (probe = false, attemptId = attempt.attemptId, numEvents = 3) =>
+				update({ runStart: { attemptId, numEvents, probe } })
+			const release = (attemptId = attempt.attemptId) =>
+				update({ runRelease: { ...attempt, attemptId, claimed: true } })
+			expect(
+				await call(
+					updateSessionProcedure,
+					{ sessionId: session.id, runClaim: { ...attempt, status: 'resuming', capacity: 3, worktrees: [] } },
+					createDaemonContext(),
+				),
+			).toMatchObject({ runClaim: 'claimed' })
+			expect(await start(false, randomUUID())).toMatchObject({ success: false })
+			expect(await start(false, attempt.attemptId, 2)).toMatchObject({ success: false })
+			if (scenario !== 'interrupt before probe') expect(await start(true)).toMatchObject({ runClaim: 'claimed' })
+			if (scenario === 'start') {
+				expect(await start()).toMatchObject({ success: true, runClaim: 'started' })
+				expect(await start()).toMatchObject({ success: true, runClaim: 'started' })
+				expect(await release()).toMatchObject({ success: false })
+				expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('running')
+				await db.update(sessions).set({ status: 'ready_for_input' }).where(eq(sessions.id, session.id))
+				return
+			}
+			await db.update(sessions).set({ status: 'interrupt_requested' }).where(eq(sessions.id, session.id))
+			expect(await start(true)).toMatchObject({ runClaim: 'stale' })
+			expect(await start()).toMatchObject({ runClaim: 'stale' })
+			expect(await release(randomUUID())).toMatchObject({ success: false })
+			expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe(
+				'interrupt_requested',
+			)
+			expect(await release()).toMatchObject({ success: true })
+			expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('interrupted')
+		},
+	)
 
 	test('claims independent worktrees once and keeps conflicting or unauthorized work queued', async () => {
 		const hostId = randomUUID()
@@ -243,6 +414,7 @@ describe('daemon/sessions/update context window limit', async () => {
 					{
 						sessionId: work.row.id,
 						runClaim: {
+							attemptId: randomUUID(),
 							status: 'ready_for_launch',
 							numEvents: work.row.num_events,
 							capacity,

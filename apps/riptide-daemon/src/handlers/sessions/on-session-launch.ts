@@ -128,12 +128,10 @@ export async function handleLaunchSession(
 		return
 	}
 
-	const admission = usesSessionRunAdmission()
-	if (admission) {
-		const claimed = await claimSessionRun({ session, services, signal })
-		if (!claimed) return
-		session = claimed
-	}
+	const admission = usesSessionRunAdmission(session.coding_agent)
+	const claimed = admission ? await claimSessionRun({ session, services, signal }) : undefined
+	if (admission && !claimed) return
+	if (claimed) session = claimed.session
 
 	// Parse the agent against the set the daemon can actually run. Anything outside it — opencode
 	// today — is rejected here until its execution path lands. See
@@ -215,5 +213,5 @@ export async function handleLaunchSession(
 	}
 
 	if (task && services.automationTargetSessionId === undefined) observeLocalManagedRouting(task, session)
-	await runSession({ session: typedSession, forkMeta, services, execute })
+	await runSession({ session: typedSession, forkMeta, services, execute, runAttempt: claimed?.attempt })
 }

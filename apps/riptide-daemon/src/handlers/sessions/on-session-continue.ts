@@ -42,10 +42,10 @@ export async function handleContinueSession(
 ) {
 	const requested = change.value
 	if (services.automationTargetSessionId !== undefined && requested.id !== services.automationTargetSessionId) return
-	const session = usesSessionRunAdmission()
-		? await claimSessionRun({ session: requested, services, signal })
-		: requested
-	if (!session) return
+	const admission = usesSessionRunAdmission(requested.coding_agent)
+	const claimed = admission ? await claimSessionRun({ session: requested, services, signal }) : undefined
+	if (admission && !claimed) return
+	const session = claimed?.session ?? requested
 
 	// Parse the agent against the set the daemon can actually run. Anything outside it — opencode
 	// today — is rejected until its execution path lands. See
@@ -133,8 +133,11 @@ export async function handleContinueSession(
 	}
 
 	// Update status to running before continuing through a persisted resume.
-	await markSessionRunningBeforeDelivery()
-	logger.info(`Marked session ${session.id} as running and continuing`)
+	// An admitted CodeLayer executor owns this transition after it subscribes to interrupts.
+	if (!claimed) {
+		await markSessionRunningBeforeDelivery()
+		logger.info(`Marked session ${session.id} as running and continuing`)
+	}
 
 	// Dispatch based on coding_agent
 	const typedSession = parseSessionForExecution(session)
@@ -153,6 +156,7 @@ export async function handleContinueSession(
 			resumeSessionId: session.id,
 			services,
 			execute: services.executors.codelayer,
+			runAttempt: claimed?.attempt,
 		})
 	} else {
 		await runSession({

@@ -58,15 +58,18 @@ export function storageAdmission(root: string, available = freeBytes(root), fore
 	return { blocked: undefined, constrained } as const
 }
 
-export function tryStorage(root: string, available = freeBytes(root), forecast = forecastRisk()) {
+type StoragePermit =
+	| { blocked: NonNullable<ReturnType<typeof storageAdmission>['blocked']>; constrained?: never; release?: never }
+	| { blocked?: never; constrained: boolean; release: () => void }
+
+export function tryStorage(root: string, available = freeBytes(root), forecast = forecastRisk()): StoragePermit {
 	const admission = storageAdmission(root, available, forecast)
-	if (admission.blocked) return { blocked: admission.blocked, release: undefined }
+	if (admission.blocked) return { blocked: admission.blocked }
 	const { constrained } = admission
 	active++
 	constrainedActive = constrained
 	let released = false
 	return {
-		blocked: undefined,
 		constrained,
 		release: () => {
 			if (released) return

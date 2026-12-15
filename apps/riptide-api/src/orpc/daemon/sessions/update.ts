@@ -1,6 +1,7 @@
 import { extractNextStepEffect } from '@humanlayer/ai/extract-next-step/effect'
 import { conversationEvents } from '@humanlayer/db/tables/conversation-events'
 import { queuedMessages } from '@humanlayer/db/tables/queued-messages'
+import { sessionRunClaims } from '@humanlayer/db/tables/session-run-claims'
 import { sessions } from '@humanlayer/db/tables/sessions'
 import { tasks } from '@humanlayer/db/tables/tasks'
 import { userSettings } from '@humanlayer/db/tables/user-settings'
@@ -49,7 +50,10 @@ export const updateSessionProcedure = daemonBase.sessions.update
 		const { userId, organizationId, hostId } = context.auth
 		const { services } = context
 		const { db } = services
-		const status = input.runClaim ? 'launching' : input.runRelease ? 'interrupted' : input.status
+		let status = input.status
+		if (input.runClaim) status = 'launching'
+		else if (input.runRelease) status = 'interrupted'
+		else if (input.runStart) status = 'running'
 
 		try {
 			const txResult = await db.transaction(async (tx) => {
@@ -92,32 +96,69 @@ export const updateSessionProcedure = daemonBase.sessions.update
 				if (!canWrite) {
 					throw errors.FORBIDDEN()
 				}
-				if (input.runClaim) {
-					const claim = input.runClaim
-					const wait =
-						session.archived || session.status !== claim.status || session.num_events !== claim.numEvents
-							? 'stale'
-							: await checkSessionRunAdmission(tx, { sessionId: session.id, hostId, ...claim })
-					if (wait) {
-						const now = BigInt(Date.now())
-						// A daemon still waiting on a continuation is not a lost daemon. Do not touch a
-						// canceled request or change the status, which would replay the continuation.
-						if (
-							wait !== 'stale' &&
-							claim.status === 'resuming' &&
-							now - session.last_activity_at >= 15_000n
-						)
-							await tx.update(sessions).set({ last_activity_at: now }).where(eq(sessions.id, session.id))
-						return { runClaim: wait, txid: await getTxId(tx) } as const
+				const attempt = input.runClaim ?? input.runStart ?? input.runRelease
+				if (attempt) {
+					// The same row lock spans claim, replay, interrupt and executor handoff.
+					const outcome = async (runClaim: 'stale' | 'claimed' | 'started') => ({
+						runClaim,
+						txid: await getTxId(tx),
+					})
+					if (session.coding_agent !== 'codelayer' || session.num_events !== attempt.numEvents)
+						return outcome('stale')
+					const [owner] = await tx
+						.select()
+						.from(sessionRunClaims)
+						.where(eq(sessionRunClaims.session_id, session.id))
+					const owns = owner?.attempt_id === attempt.attemptId && owner.num_events === attempt.numEvents
+					// An archive can interrupt an unstarted claim. Only its original owner can acknowledge it.
+					if (
+						session.archived &&
+						(!input.runRelease ||
+							session.status !== 'interrupt_requested' ||
+							!owns ||
+							owner.request_status === 'running')
+					)
+						return outcome('stale')
+					if (input.runClaim) {
+						const claim = input.runClaim
+						if (session.status === 'launching' && owns && owner.request_status === claim.status)
+							return outcome('claimed')
+						if (session.status !== claim.status || owner) return outcome('stale')
+						const wait = await checkSessionRunAdmission(tx, { sessionId: session.id, hostId, ...claim })
+						if (wait) {
+							const now = BigInt(Date.now())
+							// Refresh a waiting continuation without replaying its status transition.
+							if (
+								wait !== 'stale' &&
+								claim.status === 'resuming' &&
+								now - session.last_activity_at >= 15_000n
+							)
+								await tx
+									.update(sessions)
+									.set({ last_activity_at: now })
+									.where(eq(sessions.id, session.id))
+							return { runClaim: wait, txid: await getTxId(tx) } as const
+						}
+						const identity = {
+							attempt_id: claim.attemptId,
+							num_events: claim.numEvents,
+							request_status: claim.status,
+						}
+						await tx.insert(sessionRunClaims).values({ session_id: session.id, ...identity })
+					} else if (input.runStart) {
+						if (!owns) return outcome('stale')
+						if (!input.runStart.probe && session.status === 'running') return outcome('started')
+						if (session.status !== 'launching') return outcome('stale')
+						if (input.runStart.probe) return outcome('claimed')
+						await tx
+							.update(sessionRunClaims)
+							.set({ request_status: 'running' })
+							.where(eq(sessionRunClaims.session_id, session.id))
+					} else if (input.runRelease) {
+						const interrupted = session.status === 'interrupt_requested' && (owns || !owner)
+						if (!interrupted && !(input.runRelease.claimed && owns && session.status === 'launching'))
+							return outcome('stale')
 					}
-				} else if (
-					input.runRelease &&
-					(session.archived ||
-						session.num_events !== input.runRelease.numEvents ||
-						(session.status !== 'interrupt_requested' &&
-							!(input.runRelease.claimed && session.status === 'launching')))
-				) {
-					return { runClaim: 'stale', txid: await getTxId(tx) } as const
 				}
 
 				// Build update object with only provided fields
@@ -213,7 +254,7 @@ export const updateSessionProcedure = daemonBase.sessions.update
 							? ('interrupt' as const)
 							: null
 
-				if (drainMode) {
+				if (drainMode && !(input.runRelease && session.archived)) {
 					// Batch preference only applies in completion mode
 					let batchDelivery = true
 					if (drainMode === 'completion') {
@@ -331,6 +372,9 @@ export const updateSessionProcedure = daemonBase.sessions.update
 					await tx.update(sessions).set(updateFields).where(eq(sessions.id, input.sessionId))
 				}
 
+				if (status === 'interrupted' || status === 'ready_for_input' || status === 'failed')
+					await tx.delete(sessionRunClaims).where(eq(sessionRunClaims.session_id, session.id))
+
 				// If transitioning to interrupted, deny all pending approvals
 				if (status === 'interrupted') {
 					await rejectPendingApprovals(tx, {
@@ -432,7 +476,11 @@ export const updateSessionProcedure = daemonBase.sessions.update
 				}
 			})
 			if (txResult.runClaim !== undefined)
-				return { success: false, transactionId: txResult.txid, runClaim: txResult.runClaim }
+				return {
+					success: txResult.runClaim === 'claimed' || txResult.runClaim === 'started',
+					transactionId: txResult.txid,
+					runClaim: txResult.runClaim,
+				}
 
 			if (txResult.startedFromLaunchQueue) {
 				services.effectRuntime.runFork(
@@ -466,7 +514,7 @@ export const updateSessionProcedure = daemonBase.sessions.update
 			return {
 				success: txResult.success,
 				transactionId: txResult.txid,
-				runClaim: input.runClaim ? 'claimed' : undefined,
+				runClaim: input.runClaim ? 'claimed' : input.runStart ? 'started' : undefined,
 			}
 		} catch (error: unknown) {
 			logger.error(error, 'Failed to update session')
