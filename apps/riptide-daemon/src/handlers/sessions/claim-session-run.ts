@@ -1,0 +1,102 @@
+import { execFile } from 'node:child_process'
+import { lstat, realpath } from 'node:fs/promises'
+import { join } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
+import { promisify } from 'node:util'
+
+import { SESSION_RUN_OCCUPIED_STATUSES } from '@humanlayer/riptide-api-contract/daemon/sessions/update'
+
+import type { DaemonServices } from '@/agents/claudecode/types'
+import type { SessionChangeMessage } from '@/collections/types'
+import { storageAdmission } from '@/lib/storage-pressure'
+import logger from '@/logger'
+
+const git = promisify(execFile)
+const occupiedStatuses = new Set<string>(SESSION_RUN_OCCUPIED_STATUSES)
+
+async function inspectWorktree(session: { id: string; working_directory: string }) {
+	const cwd = session.working_directory
+	try {
+		if ((await realpath(cwd)) !== cwd) return undefined
+		const dependencies = await lstat(join(cwd, 'node_modules')).catch((error) => {
+			if (error?.code !== 'ENOENT') throw error
+		})
+		if (dependencies?.isSymbolicLink()) return undefined
+		const { stdout } = await git(
+			'git',
+			['rev-parse', '--show-toplevel', '--git-dir', '--symbolic-full-name', 'HEAD'],
+			{ cwd, timeout: 5_000 },
+		)
+		const [root, gitDir, ref] = stdout.trimEnd().split('\n')
+		const prefix = 'refs/heads/'
+		if (root === cwd && gitDir?.includes('/.git/worktrees/') && ref?.startsWith(prefix))
+			return { sessionId: session.id, path: cwd, branch: ref.slice(prefix.length) }
+	} catch {
+		// Unknown workspaces may still run alone.
+	}
+	return undefined
+}
+
+export function usesSessionRunAdmission() {
+	return process.env.HUMANLAYER_PARALLEL_ADMISSION === '1'
+}
+
+/** Wait in the existing launch/continue fiber. No board task is promoted by admission. */
+export async function claimSessionRun(input: {
+	session: Pick<SessionChangeMessage['value'], 'id' | 'task_id' | 'status' | 'num_events'>
+	services: DaemonServices
+	signal?: AbortSignal
+}) {
+	const { session, services } = input
+	const { status } = session
+	if (status !== 'ready_for_launch' && status !== 'waiting_for_workspace' && status !== 'resuming') return
+	const shutdown = services.shutdown.getShutdownSignal()
+	const signal = input.signal ? AbortSignal.any([input.signal, shutdown]) : shutdown
+	const storageRoot = process.env.HUMANLAYER_STORAGE_ROOT
+	let lastWait: string | undefined
+	while (!signal.aborted) {
+		const latest = services.collections.sessions.get(session.id)
+		if (!latest || latest.archived || latest.status !== status || latest.num_events !== session.num_events) return
+		const storage = storageRoot ? storageAdmission(storageRoot) : undefined
+		const capacity = storage?.blocked ? 0 : storage?.constrained ? 1 : 3
+		const peers = capacity > 1
+			? services.collections.sessions.toArray
+					.filter((row) => row.id !== session.id && occupiedStatuses.has(row.status))
+					.slice(0, 2)
+			: []
+		const proofs = capacity > 1 ? await Promise.all([latest, ...peers].map(inspectWorktree)) : []
+		if (signal.aborted) return
+		const result = await services.orpc.sessions.update({
+			sessionId: session.id,
+			runClaim: {
+				status,
+				numEvents: session.num_events,
+				capacity,
+				worktrees: proofs.filter((proof) => proof !== undefined),
+			},
+		})
+		if (result.runClaim === 'claimed') {
+			logger.info(
+				{
+					sessionId: session.id,
+					taskId: session.task_id,
+					agent: latest.coding_agent,
+					configuredModel: latest.model,
+					configuredEffort: latest.effort,
+				},
+				'Session run claimed',
+			)
+			return signal.aborted ? undefined : latest
+		}
+		// A mixed-version API can omit the admission result. Never execute without a claim.
+		if (!result.runClaim || result.runClaim === 'stale') return
+		const reason = storage?.blocked ? `storage-${storage.blocked}` : result.runClaim
+		if (reason !== lastWait) {
+			logger.info({ sessionId: session.id, taskId: session.task_id, reason }, 'Session run waiting for admission')
+			lastWait = reason
+		}
+		await setTimeout(5_000, undefined, { signal }).catch((error) => {
+			if (!signal.aborted) throw error
+		})
+	}
+}

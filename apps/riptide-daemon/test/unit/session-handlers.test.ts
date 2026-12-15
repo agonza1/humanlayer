@@ -11,6 +11,7 @@ import type { DaemonServices, ORPCClient } from '@/agents/claudecode/types'
 import type { SessionExecutor } from '@/agents/shared/run-session'
 import type { DaemonRuntime } from '@/effects/runtime'
 import { ClaudeSessions } from '@/effects/services/claude-sessions/claude-sessions.service'
+import { claimSessionRun } from '@/handlers/sessions/claim-session-run'
 import {
 	continuationKindFor,
 	handleContinueSession,
@@ -101,6 +102,30 @@ function createMockCollections() {
 		} as unknown as DaemonServices['collections']['providerLoginRequests'],
 	}
 }
+
+test('cancels an admission wait without retrying the claim', async () => {
+	const session = makeSessionChange({ type: 'insert', value: { status: 'ready_for_launch' } }).value
+	const controller = new AbortController()
+	let attempts = 0
+	const update: ORPCClient['sessions']['update'] = async () => {
+		attempts++
+		controller.abort()
+		return { success: false, transactionId: 'test', runClaim: 'worker-limit' }
+	}
+	const services = createMockDaemonServices({
+		orpc: { sessions: { update } } as unknown as ORPCClient,
+		collections: {
+			...createMockCollections(),
+			sessions: { get: () => session, toArray: [session] } as unknown as DaemonServices['collections']['sessions'],
+		},
+	})
+	try {
+		expect(await claimSessionRun({ session, services, signal: controller.signal })).toBeUndefined()
+		expect(attempts).toBe(1)
+	} finally {
+		await services.daemonRuntime.dispose()
+	}
+})
 
 describe('shouldLaunchSession', () => {
 	test('returns true for insert with ready_for_launch', () => {

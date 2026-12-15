@@ -6,6 +6,14 @@ import { contractBuilder } from '../../contract-builder'
 
 const TokenCountSchema = z.number().int().nonnegative()
 
+export const SESSION_RUN_OCCUPIED_STATUSES = [
+	'launching',
+	'running',
+	'needs_approval',
+	'waiting_for_usage_limit',
+	'interrupt_requested',
+] as const
+
 export const ModelTokenUsageSchema = z.object({
 	input_tokens: TokenCountSchema,
 	output_tokens: TokenCountSchema,
@@ -22,6 +30,15 @@ export const UpdateSessionInputSchema = z.object({
 	codingAgentSessionId: z.string().optional(),
 	// `lost` is derived by the API from missed heartbeats; a daemon never reports it.
 	status: SessionStatusSchema.exclude(['lost']).optional(),
+	// Claim without sending `status`: an older API cannot accidentally mark it launching.
+	runClaim: z
+		.object({
+			status: z.enum(['ready_for_launch', 'waiting_for_workspace', 'resuming']),
+			numEvents: z.number().int().nonnegative(),
+			capacity: z.number().int().min(0).max(3),
+			worktrees: z.array(z.object({ sessionId: z.uuid(), path: z.string(), branch: z.string() })).max(3),
+		})
+		.optional(),
 	model: z.string().optional(),
 	resolvedModel: z.string().optional(),
 	errorMessage: z.string().optional(),
@@ -47,6 +64,18 @@ export const UpdateSessionInputSchema = z.object({
 export const UpdateSessionOutputSchema = z.object({
 	success: z.boolean(),
 	transactionId: z.string(),
+	runClaim: z
+		.enum([
+			'claimed',
+			'stale',
+			'worker-limit',
+			'writer-limit',
+			'task-conflict',
+			'checkout-conflict',
+			'dependency-conflict',
+			'unknown-scope',
+		])
+		.optional(),
 })
 
 export const updateSessionContract = contractBuilder.input(UpdateSessionInputSchema).output(UpdateSessionOutputSchema)

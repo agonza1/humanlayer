@@ -120,8 +120,8 @@ export const launchWorkspaceSession = (row: WorkspaceLaunchRow, services: Daemon
 			}
 			return
 		}
-		yield* Effect.promise(() =>
-			handleLaunchSession({ type: 'update', value: session }, services, { workspaceSpec, workspaceSetupState }),
+		yield* Effect.promise((signal) =>
+			handleLaunchSession({ type: 'update', value: session }, services, { workspaceSpec, workspaceSetupState }, signal),
 		)
 	})
 
@@ -200,13 +200,13 @@ export const processSessionChange = (
 			yield* forkSessionRun(
 				services,
 				session.id,
-				Effect.promise(() => handleLaunchSession(change, services)),
+				Effect.promise((signal) => handleLaunchSession(change, services, undefined, signal)),
 			)
 		else if (shouldContinueSession(change))
 			yield* forkSessionContinuation(
 				services,
 				session.id,
-				Effect.promise(() => handleContinueSession(change, services)),
+				Effect.promise((signal) => handleContinueSession(change, services, signal)),
 			)
 	}).pipe(
 		(effect) =>
@@ -256,7 +256,7 @@ export const processTaskChange = (
 				yield* forkSessionRun(
 					services,
 					session.id,
-					Effect.promise(() => handleLaunchSession({ type: 'update', value: session }, services)),
+					Effect.promise((signal) => handleLaunchSession({ type: 'update', value: session }, services, undefined, signal)),
 				)
 				continue
 			}
@@ -315,7 +315,7 @@ export const makeLegacySessionLaunchExecutorLive = (services: DaemonServices) =>
 		SessionLaunchExecutor,
 		SessionLaunchExecutor.of({
 			executeSessionLaunch: ({ session }) =>
-				Effect.promise(() => handleLaunchSession({ type: 'update', value: session }, services)).pipe(
+				Effect.promise((signal) => handleLaunchSession({ type: 'update', value: session }, services, undefined, signal)).pipe(
 					reportSessionRunFailure(services, session.id),
 					Effect.withSpan('session_launch_executor.execute_session_launch', {
 						attributes: { session_id: session.id },

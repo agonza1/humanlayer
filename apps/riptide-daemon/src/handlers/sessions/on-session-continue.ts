@@ -9,6 +9,8 @@ import { ClaudeSessions } from '@/effects/services/claude-sessions/claude-sessio
 import { foldAdmissionPolicyFor } from '@/effects/services/fold-sessions/fold-session-executor'
 import logger from '@/logger'
 
+import { claimSessionRun, usesSessionRunAdmission } from './claim-session-run'
+
 /**
  * Determine if we should treat an event as a session continuation
  */
@@ -33,9 +35,15 @@ export function continuationKindFor(change: SessionChangeMessage): SessionContin
  * Handler for when a session should be continued.
  * Receives DaemonServices via dependency injection from subscriptions.ts.
  */
-export async function handleContinueSession(change: SessionChangeMessage, services: DaemonServices) {
-	const session = change.value
-	if (services.automationTargetSessionId !== undefined && session.id !== services.automationTargetSessionId) return
+export async function handleContinueSession(
+	change: SessionChangeMessage,
+	services: DaemonServices,
+	signal?: AbortSignal,
+) {
+	const requested = change.value
+	if (services.automationTargetSessionId !== undefined && requested.id !== services.automationTargetSessionId) return
+	const session = usesSessionRunAdmission() ? await claimSessionRun({ session: requested, services, signal }) : requested
+	if (!session) return
 
 	// Parse the agent against the set the daemon can actually run. Anything outside it — opencode
 	// today — is rejected until its execution path lands. See

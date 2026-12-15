@@ -325,7 +325,7 @@ async function launchDeliverySession(
 		codingAgent: source.coding_agent ?? 'claude',
 		provider: source.provider ?? 'anthropic',
 		model: useSolDiagnosis ? DELIVERY_DIAGNOSIS_MODEL : (source.model ?? 'opus'),
-		effort: useSolDiagnosis ? 'high' : undefined,
+		effort: useSolDiagnosis ? 'high' : (source.effort ?? undefined),
 		permissionsMode: useSolDiagnosis ? 'default' : (source.permissions_mode ?? 'default'),
 		labels,
 	})

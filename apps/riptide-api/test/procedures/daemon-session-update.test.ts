@@ -3,10 +3,13 @@ import { tmpdir } from 'node:os'
 
 import { conversationEvents } from '@humanlayer/db/tables/conversation-events'
 import { organizations } from '@humanlayer/db/tables/organizations'
+import { projects } from '@humanlayer/db/tables/projects'
 import { queuedMessages } from '@humanlayer/db/tables/queued-messages'
 import { sessions } from '@humanlayer/db/tables/sessions'
 import { tasks } from '@humanlayer/db/tables/tasks'
 import { userSettings } from '@humanlayer/db/tables/user-settings'
+import { workspaceRepositoryStatusForUserForHost } from '@humanlayer/db/tables/workspace-repository-status-for-user-for-host'
+import { workspaces } from '@humanlayer/db/tables/workspaces'
 import { call, isDefinedError } from '@orpc/server'
 import { and, asc, eq } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
@@ -14,6 +17,7 @@ import { Effect, Layer } from 'effect'
 import { uuidv7 } from 'uuidv7'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 
+import { type RunScope, sessionRunWait } from '../../src/db/session-run-admission'
 import {
 	ExperimentAnalyticsService,
 	type RecordCodingAgentSessionCreatedInput,
@@ -26,6 +30,22 @@ import { requireExternalTestServices } from '../utils/external-test-services'
 import { createTestDb } from '../utils/test-db'
 
 await requireExternalTestServices()
+
+test('a tool-free worker shares the three-worker cap but not the writer cap', () => {
+	const scope = (branch: string, writer = true): RunScope => ({
+		taskId: branch,
+		workspaceId: branch,
+		worktree: `/workspace/${branch}`,
+		deliverable: null,
+		repositories: [{ repositoryIdentity: 'github.com/test/work', branch, defaultBranch: 'main' }],
+		writer,
+	})
+	const writers = [scope('first'), scope('second')]
+	const diagnosis = scope('diagnosis', false)
+	expect(sessionRunWait(diagnosis, writers, 3)).toBeNull()
+	expect(sessionRunWait(scope('another', false), [...writers, diagnosis], 3)).toBe('worker-limit')
+	expect(sessionRunWait({ ...diagnosis, taskId: 'first' }, writers, 3)).toBe('task-conflict')
+})
 
 describe('daemon/sessions/update context window limit', async () => {
 	let cleanupTestDb: (() => Promise<void>) | undefined
@@ -83,6 +103,111 @@ describe('daemon/sessions/update context window limit', async () => {
 				dbReadReplica: db,
 			},
 		}),
+	})
+
+	test('claims independent worktrees once and keeps conflicting or unauthorized work queued', async () => {
+		const hostId = randomUUID()
+		const owner = { organization_id: organizationId, created_by: userId, resource_owner_user_id: userId }
+		const projectId = uuidv7()
+		const source = {
+			remoteUrl: 'https://github.com/test/admission.git',
+			repositoryIdentity: 'github.com/test/admission',
+			defaultBranch: 'main',
+			default: true,
+			autoPushBranch: false,
+			copyGlobs: [],
+		}
+		await db.insert(projects).values({ ...owner, id: projectId, name: 'Admission fixtures', repositories: [source] })
+		async function createWork(branch: string, base: string, draft = false) {
+			const workspaceId = uuidv7()
+			const repository = { ...source, defaultBranch: base, branch }
+			const path = `/tmp/admission/${workspaceId}`
+			await db.insert(workspaces).values({
+				...owner,
+				id: workspaceId,
+				project_id: projectId,
+				name: branch,
+				repositories: [repository],
+			})
+			await db.insert(workspaceRepositoryStatusForUserForHost).values({
+				organization_id: organizationId,
+				project_id: projectId,
+				workspace_id: workspaceId,
+				user_id: userId,
+				host_id: hostId,
+				repository_identity: repository.repositoryIdentity,
+				repository_remote_url: repository.remoteUrl,
+				status: 'done',
+				materialization: { kind: 'worktree', path, branch },
+			})
+			const taskId = uuidv7()
+			await db.insert(tasks).values({
+				...owner,
+				id: taskId,
+				project_id: projectId,
+				workspace_id: workspaceId,
+				name: branch,
+				is_draft: draft,
+			})
+			const row = await createSession({
+				task_id: taskId,
+				host_id: hostId,
+				working_directory: path,
+				status: 'ready_for_launch',
+				model: 'gpt-6.1-terra',
+				effort: 'medium',
+				coding_agent: 'codelayer',
+				provider: 'codex',
+			})
+			return { row, proof: { sessionId: row.id, path, branch } }
+		}
+		const first = await createWork('first', 'main')
+		const conflict = await createWork('first', 'main')
+		const dependent = await createWork('dependent', 'first')
+		const second = await createWork('second', 'main')
+		const third = await createWork('third', 'main')
+		const draft = await createWork('draft', 'main', true)
+		const context = () =>
+			createMockDaemonContext({
+				auth: createMockDaemonAuth({ userId, organizationId, hostId }),
+				services: { db, dbReadReplica: db },
+			})
+		const claim = async (work: typeof first, peers: (typeof first)[] = [], capacity = 3) =>
+			(
+				await call(
+					updateSessionProcedure,
+					{
+						sessionId: work.row.id,
+						runClaim: {
+							status: 'ready_for_launch',
+							numEvents: work.row.num_events,
+							capacity,
+							worktrees: [work, ...peers].map(({ proof }) => proof),
+						},
+					},
+					{ context: context() },
+				)
+			).runClaim
+		expect(await claim(draft)).toBe('stale')
+		expect(await claim(first, [], 0)).toBe('worker-limit')
+		expect((await Promise.all([claim(first), claim(first)])).sort()).toEqual(['claimed', 'stale'])
+		expect(await claim(first)).toBe('stale')
+		expect(await claim(conflict, [first])).toBe('checkout-conflict')
+		expect(await claim(dependent, [first])).toBe('dependency-conflict')
+		expect(await claim(second)).toBe('unknown-scope')
+		expect(await claim(second, [first], 1)).toBe('worker-limit')
+		expect(await claim(second, [first])).toBe('claimed')
+		expect(await claim(third, [first, second])).toBe('writer-limit')
+		expect((await db.select().from(sessions).where(eq(sessions.id, second.row.id)))[0]).toMatchObject({
+			status: 'launching',
+			model: second.row.model,
+			effort: second.row.effort,
+			permissions_mode: 'default',
+		})
+		await call(updateSessionProcedure, { sessionId: first.row.id, status: 'interrupted' }, { context: context() })
+		expect(await claim(third, [second])).toBe('claimed')
+		await db.update(sessions).set({ archived: true }).where(eq(sessions.id, dependent.row.id))
+		expect(await claim(dependent, [second, third])).toBe('stale')
 	})
 
 	test('persists explicit runtime context window limit as-is', async () => {
