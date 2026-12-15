@@ -2394,17 +2394,20 @@ describe('Persisted automatic delivery', () => {
 	it.effect('provides later human merge limits to independent QA', () =>
 		Effect.promise(async () => {
 			const f = await fixture()
-			await db.insert(conversationEvents).values({
-				session_id: f.source.id,
-				task_id: f.taskId,
-				organization_id: organizationId,
-				resource_owner_user_id: 'owner',
-				user_id: 'owner',
-				role: 'user',
-				event_type: 'message',
-				content: 'Human instruction: manual merge is required for this task.',
-			})
-			await f.report(prHandoff, 'assistant', Date.now() + 1)
+			const [instruction] = await db
+				.insert(conversationEvents)
+				.values({
+					session_id: f.source.id,
+					task_id: f.taskId,
+					organization_id: organizationId,
+					resource_owner_user_id: 'owner',
+					user_id: 'owner',
+					role: 'user',
+					event_type: 'message',
+					content: 'Human instruction: manual merge is required for this task.',
+				})
+				.returning({ createdAt: conversationEvents.created_at })
+			await f.report(prHandoff, 'assistant', Number(instruction!.createdAt) + 1)
 			await f.reachReview()
 			const state = await f.state()
 			const [reviewer] = await db.select().from(sessions).where(eq(sessions.id, state.managedSessionId!))
