@@ -58,6 +58,8 @@ humanlayer --local api tasks delivery submit-post-merge-review \
 
 Use the exact heads from the task delivery observation. HumanLayer records the artifact digest and requests a fresh read-only GitHub check from the assigned host. It completes the task only if the heads still match, the work and evidence are unchanged, and owner decisions and approvals are settled. Review history and recovery counts are retained. A rejected request leaves the blocker in place.
 
+If a PR-only task's previous review could not attest a human checkpoint, the owner can reconcile that checkpoint for a newer merged head. Save the owner's decision and supporting evidence as an owner-authored task artifact with the full SHAs from both the previous review and the new merge, then add `"checkpointEvidenceArtifactId":"OWNER_DECISION_ARTIFACT_UUID"` to the review payload. The decision applies to the PR-only delivery and its exact heads. HumanLayer records the idle task revision at submission and checks it and both artifacts again before completion. Open owner requests, pending approvals and other delivery blockers still apply.
+
 ## Resume after a failed GitHub check
 
 An enrolled single-repository automatic-merge task can resume once when independent review records failed GitHub Actions jobs as its sole blocker. After the normal recovery session finishes, the owning host observes the same PR and verifies that the named workflow jobs succeeded on the exact reviewed commit. HumanLayer then runs strict checkout inspection and uses one remaining independent review pass. It checks GitHub again before the merge and verifies the merge before archiving.

@@ -211,12 +211,15 @@ export type ManualMergeCompletion = z.infer<typeof ManualMergeCompletionSchema>
 export const PostMergeReviewInputSchema = z.object({
 	requestId: z.uuid(),
 	artifactId: z.uuid(),
+	checkpointEvidenceArtifactId: z.uuid().optional(),
 	heads: z.array(DeliveryHeadSchema).min(1).max(10),
 	humanCheckpointsSatisfied: z.literal(true),
 })
 export const PostMergeReviewSchema = PostMergeReviewInputSchema.extend({
 	authorizedBy: z.string(),
 	evidenceDigest: z.string(),
+	checkpointEvidenceDigest: z.string().optional(),
+	checkpointWorkRevisionDigest: z.string().optional(),
 	requestedAt: z.number(),
 	status: z.enum(['verifying', 'completed', 'rejected']),
 	verifiedAt: z.number().optional(),

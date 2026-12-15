@@ -443,7 +443,7 @@ function attentionObservationRevision(delivery: AutomaticDelivery, workRevision:
 	])
 }
 
-function manualMergeWorkHash(revision: string) {
+function deliveryWorkHash(revision: string) {
 	return createHash('sha256').update(revision).digest('hex')
 }
 
@@ -527,14 +527,36 @@ async function readPostMergeEvidence(tx: Tx, task: Task, artifactId: string, hea
 	return createHash('sha256').update(artifact.content).digest('hex')
 }
 
+async function readReconciledCheckpointEvidence(
+	tx: Tx,
+	task: Task,
+	delivery: AutomaticDelivery,
+	heads: DeliveryHead[],
+	artifactId: string,
+) {
+	const earlier = delivery.reviews.at(-1)
+	if (
+		delivery.mode !== 'pr-only' ||
+		earlier?.humanCheckpointsSatisfied !== false ||
+		!sameDeliveryHeads(earlier.heads, delivery.heads) ||
+		sameDeliveryHeads(earlier.heads, heads)
+	)
+		return null
+	return readPostMergeEvidence(tx, task, artifactId, [...earlier.heads, ...heads])
+}
+
 async function canFinishPostMergeReview(
 	tx: Tx,
 	task: Task,
 	delivery: AutomaticDelivery,
 	context: Awaited<ReturnType<typeof deliveryContext>>,
+	checkpointWorkRevisionDigest?: string,
 ) {
 	const source = context.history.find((session) => session.id === delivery.sourceSessionId)
 	const earlier = delivery.reviews.at(-1)
+	const workMatches = checkpointWorkRevisionDigest
+		? deliveryWorkHash(context.revision) === checkpointWorkRevisionDigest
+		: context.revision === delivery.workRevision
 	return Boolean(
 		!task.archived &&
 		!task.is_draft &&
@@ -546,13 +568,14 @@ async function canFinishPostMergeReview(
 		!delivery.manualMergeOffer &&
 		context.allIdle &&
 		!context.untracked &&
-		context.revision === delivery.workRevision &&
+		workMatches &&
 		source?.status === 'ready_for_input' &&
 		!source.archived &&
 		source.host_id === delivery.hostId &&
 		source.created_by === task.resource_owner_user_id &&
 		source.resource_owner_user_id === task.resource_owner_user_id &&
-		earlier?.humanCheckpointsSatisfied &&
+		earlier &&
+		(earlier.humanCheckpointsSatisfied || checkpointWorkRevisionDigest) &&
 		!earlier.optionalTestGaps &&
 		!earlier.githubCheckBlockers &&
 		(delivery.mode !== 'merge' || earlier.automaticMergeAllowed) &&
@@ -572,7 +595,9 @@ export async function requestPostMergeReview(
 	if (!delivery || delivery.authorizedBy !== task.resource_owner_user_id) return null
 	const existing = delivery.postMergeReview
 	if (existing?.requestId === input.requestId)
-		return existing.artifactId === input.artifactId && sameDeliveryHeads(existing.heads, input.heads)
+		return existing.artifactId === input.artifactId &&
+			existing.checkpointEvidenceArtifactId === input.checkpointEvidenceArtifactId &&
+			sameDeliveryHeads(existing.heads, input.heads)
 			? existing
 			: null
 	if (existing?.status === 'verifying') return null
@@ -590,10 +615,17 @@ export async function requestPostMergeReview(
 			observed.some((head) => sameTarget(head, tracked) && head.number === tracked.number),
 		) ||
 		!previous ||
-		(sameDeliveryHeads(previous.heads, observed) && deliveryReviewVerdict(previous) !== 'clean') ||
-		!(await canFinishPostMergeReview(tx, task, delivery, await deliveryContext(tx, task, delivery)))
+		(sameDeliveryHeads(previous.heads, observed) && deliveryReviewVerdict(previous) !== 'clean')
 	)
 		return null
+	const checkpointArtifactId = input.checkpointEvidenceArtifactId
+	const checkpointEvidenceDigest = checkpointArtifactId
+		? await readReconciledCheckpointEvidence(tx, task, delivery, observed, checkpointArtifactId)
+		: null
+	if (checkpointArtifactId && !checkpointEvidenceDigest) return null
+	const context = await deliveryContext(tx, task, delivery)
+	const checkpointWorkRevisionDigest = checkpointEvidenceDigest ? deliveryWorkHash(context.revision) : undefined
+	if (!(await canFinishPostMergeReview(tx, task, delivery, context, checkpointWorkRevisionDigest))) return null
 	const evidenceDigest = await readPostMergeEvidence(tx, task, input.artifactId, observed)
 	if (!evidenceDigest) return null
 
@@ -602,6 +634,8 @@ export async function requestPostMergeReview(
 		heads: observed,
 		authorizedBy: task.resource_owner_user_id,
 		evidenceDigest,
+		checkpointEvidenceDigest: checkpointEvidenceDigest ?? undefined,
+		checkpointWorkRevisionDigest,
 		requestedAt: Date.now(),
 		status: 'verifying',
 	}
@@ -633,7 +667,7 @@ export async function requestManualMergeDecision(
 	if (!offered || offered.id !== offerId || !delivery.manualMergeOffer) return null
 	const context = await deliveryContext(tx, task, delivery)
 	const review = await optionalManualMergeReview(tx, task, delivery, context, offered.heads)
-	if (!review || manualMergeWorkHash(context.revision) !== delivery.manualMergeOffer.workHash) return null
+	if (!review || deliveryWorkHash(context.revision) !== delivery.manualMergeOffer.workHash) return null
 	if (previous?.status === 'verifying') return null
 	const fields = {
 		id: decisionId,
@@ -658,7 +692,7 @@ export async function canNotifyManualMergeDecision(tx: Tx, task: Task, delivery:
 	const context = await deliveryContext(tx, task, delivery)
 	return Boolean(
 		(await optionalManualMergeReview(tx, task, delivery, context, offer.heads)) &&
-		manualMergeWorkHash(context.revision) === delivery.manualMergeOffer?.workHash,
+		deliveryWorkHash(context.revision) === delivery.manualMergeOffer?.workHash,
 	)
 }
 
@@ -832,7 +866,13 @@ export async function claimTaskDelivery(
 		if (
 			pendingReview &&
 			(now - pendingReview.requestedAt > 3 * DELIVERY_LEASE_MS ||
-				!(await canFinishPostMergeReview(tx, task, delivery, context)))
+				!(await canFinishPostMergeReview(
+					tx,
+					task,
+					delivery,
+					context,
+					pendingReview.checkpointWorkRevisionDigest,
+				)))
 		) {
 			pendingReview.status = 'rejected'
 			await saveDelivery(tx, task, delivery)
@@ -1169,10 +1209,30 @@ export async function completeTaskDelivery(
 				))
 		const postMergeReview = delivery.postMergeReview
 		if (postMergeReview?.status === 'verifying' && lease.postMergeReviewId === postMergeReview.requestId) {
+			const checkpointArtifactId = postMergeReview.checkpointEvidenceArtifactId
+			const checkpointReconciled = Boolean(
+				checkpointArtifactId &&
+				postMergeReview.checkpointEvidenceDigest &&
+				postMergeReview.checkpointWorkRevisionDigest &&
+				(await readReconciledCheckpointEvidence(
+					tx,
+					task,
+					delivery,
+					postMergeReview.heads,
+					checkpointArtifactId,
+				)) === postMergeReview.checkpointEvidenceDigest,
+			)
 			const eligible =
 				postMergeReview.authorizedBy === task.resource_owner_user_id &&
 				Date.now() - postMergeReview.requestedAt <= 3 * DELIVERY_LEASE_MS &&
-				(await canFinishPostMergeReview(tx, task, delivery, context)) &&
+				(!checkpointArtifactId || checkpointReconciled) &&
+				(await canFinishPostMergeReview(
+					tx,
+					task,
+					delivery,
+					context,
+					postMergeReview.checkpointWorkRevisionDigest,
+				)) &&
 				(await readPostMergeEvidence(tx, task, postMergeReview.artifactId, postMergeReview.heads)) ===
 					postMergeReview.evidenceDigest
 			if (
@@ -1230,7 +1290,7 @@ export async function completeTaskDelivery(
 		if (confirmed) {
 			const checkedAt = Date.now()
 			delivery.attentionObservation = { checkedAt, heads, changedAt: changed ? checkedAt : previous?.changedAt }
-			const workHash = manualMergeWorkHash(context.revision)
+			const workHash = deliveryWorkHash(context.revision)
 			if (
 				review &&
 				(delivery.manualMergeOffer?.reviewSessionId !== review.sessionId ||
