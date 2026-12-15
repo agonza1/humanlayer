@@ -42,7 +42,9 @@ export async function handleContinueSession(
 ) {
 	const requested = change.value
 	if (services.automationTargetSessionId !== undefined && requested.id !== services.automationTargetSessionId) return
-	const session = usesSessionRunAdmission() ? await claimSessionRun({ session: requested, services, signal }) : requested
+	const session = usesSessionRunAdmission()
+		? await claimSessionRun({ session: requested, services, signal })
+		: requested
 	if (!session) return
 
 	// Parse the agent against the set the daemon can actually run. Anything outside it — opencode

@@ -11,7 +11,7 @@ import { userSettings } from '@humanlayer/db/tables/user-settings'
 import { workspaceRepositoryStatusForUserForHost } from '@humanlayer/db/tables/workspace-repository-status-for-user-for-host'
 import { workspaces } from '@humanlayer/db/tables/workspaces'
 import { call, isDefinedError } from '@orpc/server'
-import { and, asc, eq } from 'drizzle-orm'
+import { and, asc, eq, sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { Effect, Layer } from 'effect'
 import { uuidv7 } from 'uuidv7'
@@ -105,6 +105,68 @@ describe('daemon/sessions/update context window limit', async () => {
 		}),
 	})
 
+	test('a claim waiting on the session row does not overwrite a committed interrupt', async () => {
+		const session = await createSession({ status: 'resuming', num_events: 3 })
+		const { pendingClaim } = await db.transaction(async (tx) => {
+			// Model the interrupt procedure after it takes the row lock and before it writes.
+			const [locker] = await tx
+				.select({ pid: sql<number>`pg_backend_pid()` })
+				.from(sessions)
+				.where(eq(sessions.id, session.id))
+				.for('no key update')
+			if (!locker) throw new Error('Missing session to interrupt')
+			const pendingClaim = call(
+				updateSessionProcedure,
+				{
+					sessionId: session.id,
+					runClaim: { status: 'resuming', numEvents: session.num_events, capacity: 1, worktrees: [] },
+				},
+				createDaemonContext(),
+			)
+			// Observe the lock wait instead of guessing how far the claim got from elapsed time.
+			await expect
+				.poll(async () => {
+					const [row] = await db.execute<{ blocked: boolean }>(sql`
+						select exists (select 1 from pg_stat_activity
+							where datname = current_database() and ${locker.pid}::int = any(pg_blocking_pids(pid))) as blocked
+					`)
+					return row?.blocked
+				})
+				.toBe(true)
+			await tx.update(sessions).set({ status: 'interrupt_requested' }).where(eq(sessions.id, session.id))
+			return { pendingClaim }
+		})
+		expect(await pendingClaim).toMatchObject({ success: false, runClaim: 'stale' })
+		expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe(
+			'interrupt_requested',
+		)
+		const release = (numEvents: number) =>
+			call(
+				updateSessionProcedure,
+				{ sessionId: session.id, runRelease: { numEvents, claimed: false } },
+				createDaemonContext(),
+			)
+		expect(await release(2)).toMatchObject({ success: false })
+		expect(await release(3)).toMatchObject({ success: true })
+		expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('interrupted')
+	})
+
+	test('releases a claimed continuation only before the executor starts', async () => {
+		const session = await createSession({ status: 'launching', num_events: 3 })
+		const release = (claimed: boolean) =>
+			call(
+				updateSessionProcedure,
+				{ sessionId: session.id, runRelease: { numEvents: session.num_events, claimed } },
+				createDaemonContext(),
+			)
+		expect(await release(false)).toMatchObject({ success: false })
+		expect(await release(true)).toMatchObject({ success: true })
+		expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('interrupted')
+		await db.update(sessions).set({ status: 'running' }).where(eq(sessions.id, session.id))
+		expect(await release(true)).toMatchObject({ success: false })
+		expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('running')
+	})
+
 	test('claims independent worktrees once and keeps conflicting or unauthorized work queued', async () => {
 		const hostId = randomUUID()
 		const owner = { organization_id: organizationId, created_by: userId, resource_owner_user_id: userId }
@@ -117,7 +179,9 @@ describe('daemon/sessions/update context window limit', async () => {
 			autoPushBranch: false,
 			copyGlobs: [],
 		}
-		await db.insert(projects).values({ ...owner, id: projectId, name: 'Admission fixtures', repositories: [source] })
+		await db
+			.insert(projects)
+			.values({ ...owner, id: projectId, name: 'Admission fixtures', repositories: [source] })
 		async function createWork(branch: string, base: string, draft = false) {
 			const workspaceId = uuidv7()
 			const repository = { ...source, defaultBranch: base, branch }

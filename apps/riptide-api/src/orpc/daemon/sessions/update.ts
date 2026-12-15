@@ -49,7 +49,7 @@ export const updateSessionProcedure = daemonBase.sessions.update
 		const { userId, organizationId, hostId } = context.auth
 		const { services } = context
 		const { db } = services
-		const status = input.runClaim ? 'launching' : input.status
+		const status = input.runClaim ? 'launching' : input.runRelease ? 'interrupted' : input.status
 
 		try {
 			const txResult = await db.transaction(async (tx) => {
@@ -68,13 +68,14 @@ export const updateSessionProcedure = daemonBase.sessions.update
 						model_usage: sessions.model_usage,
 						applied_usage_report_keys: sessions.applied_usage_report_keys,
 						status: sessions.status,
-					archived: sessions.archived,
-					num_events: sessions.num_events,
-					last_activity_at: sessions.last_activity_at,
+						archived: sessions.archived,
+						num_events: sessions.num_events,
+						last_activity_at: sessions.last_activity_at,
 					})
 					.from(sessions)
 					.where(and(eq(sessions.id, input.sessionId), eq(sessions.organization_id, organizationId)))
 					.limit(1)
+					// Interrupt takes the same row lock. Hold it from validation through the status write.
 					.for('no key update')
 
 				if (!session) {
@@ -101,10 +102,22 @@ export const updateSessionProcedure = daemonBase.sessions.update
 						const now = BigInt(Date.now())
 						// A daemon still waiting on a continuation is not a lost daemon. Do not touch a
 						// canceled request or change the status, which would replay the continuation.
-						if (wait !== 'stale' && claim.status === 'resuming' && now - session.last_activity_at >= 15_000n)
+						if (
+							wait !== 'stale' &&
+							claim.status === 'resuming' &&
+							now - session.last_activity_at >= 15_000n
+						)
 							await tx.update(sessions).set({ last_activity_at: now }).where(eq(sessions.id, session.id))
 						return { runClaim: wait, txid: await getTxId(tx) } as const
 					}
+				} else if (
+					input.runRelease &&
+					(session.archived ||
+						session.num_events !== input.runRelease.numEvents ||
+						(session.status !== 'interrupt_requested' &&
+							!(input.runRelease.claimed && session.status === 'launching')))
+				) {
+					return { runClaim: 'stale', txid: await getTxId(tx) } as const
 				}
 
 				// Build update object with only provided fields

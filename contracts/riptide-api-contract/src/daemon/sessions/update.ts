@@ -39,6 +39,9 @@ export const UpdateSessionInputSchema = z.object({
 			worktrees: z.array(z.object({ sessionId: z.uuid(), path: z.string(), branch: z.string() })).max(3),
 		})
 		.optional(),
+	// Acknowledge an interrupt or release a claim that never reached an executor.
+	// Do not send `status` with this field: an older API must not apply an unguarded update.
+	runRelease: z.object({ numEvents: z.number().int().nonnegative(), claimed: z.boolean() }).optional(),
 	model: z.string().optional(),
 	resolvedModel: z.string().optional(),
 	errorMessage: z.string().optional(),

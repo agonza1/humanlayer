@@ -104,7 +104,10 @@ function createMockCollections() {
 }
 
 test('cancels an admission wait without retrying the claim', async () => {
-	const session = makeSessionChange({ type: 'insert', value: { status: 'ready_for_launch' } }).value
+	const session = makeSessionChange({
+		type: 'insert',
+		value: { id: 'session-123', status: 'ready_for_launch' },
+	}).value
 	const controller = new AbortController()
 	let attempts = 0
 	const update: ORPCClient['sessions']['update'] = async () => {
@@ -116,7 +119,10 @@ test('cancels an admission wait without retrying the claim', async () => {
 		orpc: { sessions: { update } } as unknown as ORPCClient,
 		collections: {
 			...createMockCollections(),
-			sessions: { get: () => session, toArray: [session] } as unknown as DaemonServices['collections']['sessions'],
+			sessions: {
+				get: () => session,
+				toArray: [session],
+			} as unknown as DaemonServices['collections']['sessions'],
 		},
 	})
 	try {
@@ -126,6 +132,61 @@ test('cancels an admission wait without retrying the claim', async () => {
 		await services.daemonRuntime.dispose()
 	}
 })
+
+test.each(['synced interrupt', 'stale claim', 'late claim'] as const)(
+	'releases an unstarted continuation after %s',
+	async (scenario) => {
+		const session = makeSessionChange({
+			type: 'update',
+			value: { id: 'session-123', status: 'resuming', coding_agent: 'codelayer', num_events: 3 },
+		}).value
+		const controller = new AbortController()
+		const claimStarted = Promise.withResolvers<void>()
+		const claimResponse = Promise.withResolvers<Awaited<ReturnType<ORPCClient['sessions']['update']>>>()
+		const update = vi.fn<ORPCClient['sessions']['update']>(async (input) => {
+			if (input.runClaim) {
+				claimStarted.resolve()
+				return claimResponse.promise
+			}
+			return { success: true, transactionId: 'test' }
+		})
+		let current = session
+		const services = createMockDaemonServices({
+			orpc: { sessions: { update } } as unknown as ORPCClient,
+			collections: {
+				...createMockCollections(),
+				sessions: {
+					get: () => current,
+					toArray: [current],
+				} as unknown as DaemonServices['collections']['sessions'],
+			},
+		})
+		try {
+			const pending = claimSessionRun({ session, services, signal: controller.signal })
+			await claimStarted.promise
+			if (scenario === 'late claim') controller.abort()
+			if (scenario === 'synced interrupt') current = { ...session, status: 'interrupt_requested' }
+			const outcomes = {
+				'synced interrupt': 'worker-limit',
+				'stale claim': 'stale',
+				'late claim': 'claimed',
+			} as const
+			claimResponse.resolve({
+				success: scenario === 'late claim',
+				transactionId: 'test',
+				runClaim: outcomes[scenario],
+			})
+			expect(await pending).toBeUndefined()
+			expect(update).toHaveBeenCalledTimes(2)
+			expect(update).toHaveBeenLastCalledWith({
+				sessionId: session.id,
+				runRelease: { numEvents: 3, claimed: scenario === 'late claim' },
+			})
+		} finally {
+			await services.daemonRuntime.dispose()
+		}
+	},
+)
 
 describe('shouldLaunchSession', () => {
 	test('returns true for insert with ready_for_launch', () => {

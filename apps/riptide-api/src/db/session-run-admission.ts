@@ -51,7 +51,8 @@ export function sessionRunWait(
 			for (const peer of other.repositories) {
 				if (repo.repositoryIdentity.toLowerCase() !== peer.repositoryIdentity.toLowerCase()) continue
 				if (repo.branch === peer.branch) return 'checkout-conflict'
-				if (repo.branch === peer.defaultBranch || peer.branch === repo.defaultBranch) return 'dependency-conflict'
+				if (repo.branch === peer.defaultBranch || peer.branch === repo.defaultBranch)
+					return 'dependency-conflict'
 			}
 		}
 	}
@@ -119,7 +120,9 @@ export async function checkSessionRunAdmission(
 			posix.isAbsolute(row.worktree) &&
 			input.worktrees.some(
 				(proof) =>
-					proof.sessionId === row.id && proof.path === row.worktree && proof.branch === row.repositories?.[0]?.branch,
+					proof.sessionId === row.id &&
+					proof.path === row.worktree &&
+					proof.branch === row.repositories?.[0]?.branch,
 			)
 				? posix.normalize(row.worktree).replace(/\/$/, '').normalize().toLowerCase()
 				: null,

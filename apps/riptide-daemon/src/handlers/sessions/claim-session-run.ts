@@ -53,17 +53,26 @@ export async function claimSessionRun(input: {
 	const shutdown = services.shutdown.getShutdownSignal()
 	const signal = input.signal ? AbortSignal.any([input.signal, shutdown]) : shutdown
 	const storageRoot = process.env.HUMANLAYER_STORAGE_ROOT
+	const release = (claimed: boolean) =>
+		services.orpc.sessions.update({ sessionId: session.id, runRelease: { numEvents: session.num_events, claimed } })
+	const hasInterrupt = (row: SessionChangeMessage['value'] | undefined) =>
+		row?.status === 'interrupt_requested' && !row.archived && row.num_events === session.num_events
 	let lastWait: string | undefined
 	while (!signal.aborted) {
 		const latest = services.collections.sessions.get(session.id)
+		if (hasInterrupt(latest) && status === 'resuming') {
+			await release(false)
+			return
+		}
 		if (!latest || latest.archived || latest.status !== status || latest.num_events !== session.num_events) return
 		const storage = storageRoot ? storageAdmission(storageRoot) : undefined
 		const capacity = storage?.blocked ? 0 : storage?.constrained ? 1 : 3
-		const peers = capacity > 1
-			? services.collections.sessions.toArray
-					.filter((row) => row.id !== session.id && occupiedStatuses.has(row.status))
-					.slice(0, 2)
-			: []
+		const peers =
+			capacity > 1
+				? services.collections.sessions.toArray
+						.filter((row) => row.id !== session.id && occupiedStatuses.has(row.status))
+						.slice(0, 2)
+				: []
 		const proofs = capacity > 1 ? await Promise.all([latest, ...peers].map(inspectWorktree)) : []
 		if (signal.aborted) return
 		const result = await services.orpc.sessions.update({
@@ -75,7 +84,12 @@ export async function claimSessionRun(input: {
 				worktrees: proofs.filter((proof) => proof !== undefined),
 			},
 		})
+		const interrupted = hasInterrupt(services.collections.sessions.get(session.id))
 		if (result.runClaim === 'claimed') {
+			if (signal.aborted || interrupted) {
+				await release(true)
+				return
+			}
 			logger.info(
 				{
 					sessionId: session.id,
@@ -86,7 +100,13 @@ export async function claimSessionRun(input: {
 				},
 				'Session run claimed',
 			)
-			return signal.aborted ? undefined : latest
+			return latest
+		}
+		if (status === 'resuming' && result.runClaim && (interrupted || result.runClaim === 'stale')) {
+			// The RPC may see the interrupt before the sync collection does. The API checks the
+			// generation and only acknowledges an interrupt, never a running or launching row.
+			await release(false)
+			return
 		}
 		// A mixed-version API can omit the admission result. Never execute without a claim.
 		if (!result.runClaim || result.runClaim === 'stale') return

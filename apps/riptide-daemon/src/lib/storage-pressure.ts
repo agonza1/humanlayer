@@ -50,20 +50,23 @@ let active = 0
 let constrainedActive = false
 export function storageAdmission(root: string, available = freeBytes(root), forecast = forecastRisk()) {
 	const level = storageLevel(available)
-	if (level === 'critical' || level === 'emergency' || level === 'unavailable') return { blocked: level } as const
+	if (level === 'critical' || level === 'emergency' || level === 'unavailable')
+		return { blocked: level, constrained: undefined } as const
 	const constrained = level === 'constrained' || forecast
-	if (constrainedActive || active >= (constrained ? 1 : 2)) return { blocked: 'busy' } as const
-	return { constrained } as const
+	if (constrainedActive || active >= (constrained ? 1 : 2))
+		return { blocked: 'busy', constrained: undefined } as const
+	return { blocked: undefined, constrained } as const
 }
 
 export function tryStorage(root: string, available = freeBytes(root), forecast = forecastRisk()) {
 	const admission = storageAdmission(root, available, forecast)
-	if (admission.blocked) return admission
+	if (admission.blocked) return { blocked: admission.blocked, release: undefined }
 	const { constrained } = admission
 	active++
 	constrainedActive = constrained
 	let released = false
 	return {
+		blocked: undefined,
 		constrained,
 		release: () => {
 			if (released) return
