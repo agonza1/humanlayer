@@ -6,6 +6,7 @@ import { setTimeout } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 import { SESSION_RUN_OCCUPIED_STATUSES } from '@humanlayer/riptide-api-contract/daemon/sessions/update'
+import { isLaunchableCodingAgent } from '@humanlayer/schemas/coding-agent'
 
 import type { DaemonServices } from '@/agents/claudecode/types'
 import type { SessionChangeMessage } from '@/collections/types'
@@ -40,17 +41,18 @@ async function inspectWorktree(session: { id: string; working_directory: string 
 }
 
 export function usesSessionRunAdmission(agent: string | null) {
-	return agent === 'codelayer' && process.env.HUMANLAYER_PARALLEL_ADMISSION === '1'
+	return isLaunchableCodingAgent(agent) && process.env.HUMANLAYER_PARALLEL_ADMISSION === '1'
 }
 
 /** Wait in the existing launch/continue fiber. No board task is promoted by admission. */
 export async function claimSessionRun(input: {
-	session: Pick<SessionChangeMessage['value'], 'id' | 'task_id' | 'status' | 'num_events'>
+	session: Pick<SessionChangeMessage['value'], 'id' | 'task_id' | 'status' | 'num_events' | 'coding_agent'>
 	services: DaemonServices
 	signal?: AbortSignal
 }) {
 	const { session, services } = input
-	const { status } = session
+	const { status, coding_agent: codingAgent } = session
+	if (!isLaunchableCodingAgent(codingAgent)) return
 	if (status !== 'ready_for_launch' && status !== 'waiting_for_workspace' && status !== 'resuming') return
 	const shutdown = services.shutdown.getShutdownSignal()
 	const signal = input.signal ? AbortSignal.any([input.signal, shutdown]) : shutdown
@@ -70,7 +72,7 @@ export async function claimSessionRun(input: {
 		}
 		if (
 			!latest ||
-			latest.coding_agent !== 'codelayer' ||
+			latest.coding_agent !== codingAgent ||
 			latest.archived ||
 			latest.status !== status ||
 			latest.num_events !== session.num_events
@@ -89,6 +91,7 @@ export async function claimSessionRun(input: {
 		const result = await services.orpc.sessions.update({
 			sessionId: session.id,
 			runClaim: {
+				codingAgent,
 				status,
 				...attempt,
 				capacity,

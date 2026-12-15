@@ -5,6 +5,7 @@ import { sessionRunClaims } from '@humanlayer/db/tables/session-run-claims'
 import { sessions } from '@humanlayer/db/tables/sessions'
 import { tasks } from '@humanlayer/db/tables/tasks'
 import { userSettings } from '@humanlayer/db/tables/user-settings'
+import { isLaunchableCodingAgent } from '@humanlayer/schemas/coding-agent'
 import { resolveEffectiveContextWindow } from '@humanlayer/schemas/effect/model-context'
 import { isStructuredTaskWorkflow } from '@humanlayer/schemas/effect/taskconfiguration'
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm'
@@ -96,6 +97,26 @@ export const updateSessionProcedure = daemonBase.sessions.update
 				if (!canWrite) {
 					throw errors.FORBIDDEN()
 				}
+				if (input.runOwnerId) {
+					// An interrupted warm worker can finish after its successor has claimed this row.
+					// Keep this check under the session lock, before draining any queued messages.
+					const [owner] = await tx
+						.select()
+						.from(sessionRunClaims)
+						.where(eq(sessionRunClaims.session_id, session.id))
+					if (
+						owner?.attempt_id !== input.runOwnerId ||
+						(status !== 'failed' && owner.request_status !== 'running')
+					)
+						return { runClaim: 'stale', txid: await getTxId(tx) } as const
+					// A stop can commit while the provider is finishing. Acknowledge it once,
+					// draining only interrupt-and-send instead of treating it as a completion.
+					if (session.status === 'interrupt_requested') {
+						if (status === 'ready_for_input' || status === 'failed') status = 'interrupted'
+						else if (status && status !== 'interrupted')
+							return { runClaim: 'stale', txid: await getTxId(tx) } as const
+					}
+				}
 				const attempt = input.runClaim ?? input.runStart ?? input.runRelease
 				if (attempt) {
 					// The same row lock spans claim, replay, interrupt and executor handoff.
@@ -103,7 +124,7 @@ export const updateSessionProcedure = daemonBase.sessions.update
 						runClaim,
 						txid: await getTxId(tx),
 					})
-					if (session.coding_agent !== 'codelayer' || session.num_events !== attempt.numEvents)
+					if (!isLaunchableCodingAgent(session.coding_agent) || session.num_events !== attempt.numEvents)
 						return outcome('stale')
 					const [owner] = await tx
 						.select()
@@ -121,6 +142,7 @@ export const updateSessionProcedure = daemonBase.sessions.update
 						return outcome('stale')
 					if (input.runClaim) {
 						const claim = input.runClaim
+						if (session.coding_agent !== (claim.codingAgent ?? 'codelayer')) return outcome('stale')
 						if (session.status === 'launching' && owns && owner.request_status === claim.status)
 							return outcome('claimed')
 						if (session.status !== claim.status || owner) return outcome('stale')
@@ -254,7 +276,7 @@ export const updateSessionProcedure = daemonBase.sessions.update
 							? ('interrupt' as const)
 							: null
 
-				if (drainMode && !(input.runRelease && session.archived)) {
+				if (drainMode && !((input.runRelease || input.runOwnerId) && session.archived)) {
 					// Batch preference only applies in completion mode
 					let batchDelivery = true
 					if (drainMode === 'completion') {

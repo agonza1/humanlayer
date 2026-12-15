@@ -143,6 +143,7 @@ export async function handleLaunchSession(
 		)
 		await services.orpc.sessions.update({
 			sessionId: session.id,
+			runOwnerId: claimed?.attempt.attemptId,
 			status: 'failed',
 			errorMessage: `The ${session.coding_agent} coding agent is not currently supported.`,
 		})
@@ -178,6 +179,7 @@ export async function handleLaunchSession(
 		logger.error({ sessionId: session.id }, 'Received an invalid session from the sync collection')
 		await services.orpc.sessions.update({
 			sessionId: session.id,
+			runOwnerId: claimed?.attempt.attemptId,
 			status: 'failed',
 			errorMessage: 'Session data could not be validated before launch.',
 		})
@@ -194,6 +196,7 @@ export async function handleLaunchSession(
 			logger.error({ sessionId: session.id }, 'Forked session missing fork metadata in fork_data')
 			await services.orpc.sessions.update({
 				sessionId: session.id,
+				runOwnerId: claimed?.attempt.attemptId,
 				status: 'failed',
 				errorMessage: 'Forked session missing fork metadata',
 			})
@@ -205,6 +208,7 @@ export async function handleLaunchSession(
 			logger.error({ sessionId: session.id, forkMeta: rawForkMeta }, 'Forked session has invalid fork metadata')
 			await services.orpc.sessions.update({
 				sessionId: session.id,
+				runOwnerId: claimed?.attempt.attemptId,
 				status: 'failed',
 				errorMessage: 'Forked session has invalid fork metadata',
 			})
@@ -212,6 +216,10 @@ export async function handleLaunchSession(
 		}
 	}
 
-	if (task && services.automationTargetSessionId === undefined) observeLocalManagedRouting(task, session)
+	// Adaptive launches choose once inside CodeLayer, after resolving the host catalog.
+	const deferRouting =
+		process.env.HUMANLAYER_ADAPTIVE_DEVELOPMENT === '1' && session.coding_agent === 'codelayer' && !forkMeta
+	if (task && services.automationTargetSessionId === undefined && !deferRouting)
+		observeLocalManagedRouting(task, session)
 	await runSession({ session: typedSession, forkMeta, services, execute, runAttempt: claimed?.attempt })
 }

@@ -23,6 +23,7 @@ import {
 	type RecordCodingAgentSessionCreatedInput,
 } from '../../src/effects/services/experiment-analytics/experiment-analytics.service'
 import logger from '../../src/logger'
+import { createEventProcedure } from '../../src/orpc/daemon/sessions/events/create'
 import { updateSessionProcedure } from '../../src/orpc/daemon/sessions/update'
 import { billingAccessLayer, createMockDaemonAuth, createMockDaemonContext } from '../mocks'
 import { createRuntimeWithTestPostgresLayer } from '../utils/effect-procedure-test-runtime'
@@ -164,7 +165,7 @@ describe('daemon/sessions/update context window limit', async () => {
 	})
 
 	test.each(['claude', 'fold'] as const)(
-		'leaves %s continuations with their original executor',
+		'rejects legacy CodeLayer claims for %s continuations',
 		async (coding_agent) => {
 			const session = await createSession({ status: 'resuming', coding_agent })
 			expect(
@@ -300,51 +301,134 @@ describe('daemon/sessions/update context window limit', async () => {
 		},
 	)
 
-	test.each(['interrupt before probe', 'interrupt after probe', 'start'] as const)(
-		'checks the committed claim again at executor handoff (%s)',
-		async (scenario) => {
-			const session = await createSession({ status: 'resuming', coding_agent: 'codelayer', num_events: 3 })
-			const attempt = { attemptId: randomUUID(), numEvents: 3 }
-			const update = (
-				input:
-					| { runStart: { attemptId: string; numEvents: number; probe: boolean } }
-					| { runRelease: { attemptId: string; numEvents: number; claimed: boolean } },
-			) => call(updateSessionProcedure, { sessionId: session.id, ...input }, createDaemonContext())
-			const start = (probe = false, attemptId = attempt.attemptId, numEvents = 3) =>
-				update({ runStart: { attemptId, numEvents, probe } })
-			const release = (attemptId = attempt.attemptId) =>
-				update({ runRelease: { ...attempt, attemptId, claimed: true } })
+	test.each(
+		(['claude', 'fold', 'codelayer'] as const).flatMap((codingAgent) =>
+			['interrupt before probe', 'interrupt after probe', 'start'].map((scenario) => ({ codingAgent, scenario })),
+		),
+	)('checks the committed claim again at $codingAgent handoff ($scenario)', async ({ codingAgent, scenario }) => {
+		const session = await createSession({ status: 'resuming', coding_agent: codingAgent, num_events: 3 })
+		const attempt = { attemptId: randomUUID(), numEvents: 3 }
+		const update = (
+			input:
+				| { runStart: { attemptId: string; numEvents: number; probe: boolean } }
+				| { runRelease: { attemptId: string; numEvents: number; claimed: boolean } },
+		) => call(updateSessionProcedure, { sessionId: session.id, ...input }, createDaemonContext())
+		const start = (probe = false, attemptId = attempt.attemptId, numEvents = 3) =>
+			update({ runStart: { attemptId, numEvents, probe } })
+		const release = (attemptId = attempt.attemptId) =>
+			update({ runRelease: { ...attempt, attemptId, claimed: true } })
+		expect(
+			await call(
+				updateSessionProcedure,
+				{
+					sessionId: session.id,
+					runClaim: { ...attempt, codingAgent, status: 'resuming', capacity: 3, worktrees: [] },
+				},
+				createDaemonContext(),
+			),
+		).toMatchObject({ runClaim: 'claimed' })
+		expect(await start(false, randomUUID())).toMatchObject({ success: false })
+		expect(await start(false, attempt.attemptId, 2)).toMatchObject({ success: false })
+		if (scenario !== 'interrupt before probe') expect(await start(true)).toMatchObject({ runClaim: 'claimed' })
+		if (scenario === 'start') {
+			expect(await start()).toMatchObject({ success: true, runClaim: 'started' })
+			expect(await start()).toMatchObject({ success: true, runClaim: 'started' })
+			expect(await release()).toMatchObject({ success: false })
+			expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('running')
+			await db.update(sessions).set({ status: 'ready_for_input' }).where(eq(sessions.id, session.id))
+			return
+		}
+		await db.update(sessions).set({ status: 'interrupt_requested' }).where(eq(sessions.id, session.id))
+		expect(await start(true)).toMatchObject({ runClaim: 'stale' })
+		expect(await start()).toMatchObject({ runClaim: 'stale' })
+		expect(await release(randomUUID())).toMatchObject({ success: false })
+		expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe(
+			'interrupt_requested',
+		)
+		expect(await release()).toMatchObject({ success: true })
+		expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('interrupted')
+	})
+
+	test.each(['claude', 'fold'] as const)(
+		'fences late %s finalization and events after interrupt-and-send',
+		async (codingAgent) => {
+			const session = await createSession({ status: 'resuming', coding_agent: codingAgent, num_events: 3 })
+			const sessionId = session.id
+			const context = createDaemonContext()
+			const claim = (attemptId: string, numEvents: number) =>
+				call(
+					updateSessionProcedure,
+					{
+						sessionId,
+						runClaim: { codingAgent, attemptId, numEvents, status: 'resuming', capacity: 3, worktrees: [] },
+					},
+					context,
+				)
+			const prior = { attemptId: randomUUID(), numEvents: 3 }
+			expect(await claim(prior.attemptId, 3)).toMatchObject({ runClaim: 'claimed' })
+			await db.insert(queuedMessages).values({
+				id: uuidv7(),
+				session_id: sessionId,
+				organization_id: organizationId,
+				resource_owner_user_id: userId,
+				content: 'replacement',
+				status: 'pending',
+				deliver_on_interrupt: true,
+			})
+			await db.update(sessions).set({ status: 'interrupt_requested' }).where(eq(sessions.id, sessionId))
+			expect(
+				await call(updateSessionProcedure, { sessionId, runStart: { ...prior, probe: false } }, context),
+			).toMatchObject({ runClaim: 'stale' })
+			expect(
+				await call(updateSessionProcedure, { sessionId, runRelease: { ...prior, claimed: true } }, context),
+			).toMatchObject({ success: true })
+			const lateAck = () =>
+				call(updateSessionProcedure, { sessionId, status: 'interrupted', runOwnerId: prior.attemptId }, context)
+			expect(await lateAck()).toMatchObject({ runClaim: 'stale' })
+			const next = { attemptId: randomUUID(), numEvents: 4 }
+			expect(await claim(next.attemptId, 4)).toMatchObject({ runClaim: 'claimed' })
+			expect(await lateAck()).toMatchObject({ runClaim: 'stale' })
+			expect(
+				await call(
+					createEventProcedure,
+					{
+						sessionId,
+						runOwnerId: prior.attemptId,
+						eventId: uuidv7(),
+						codingAgentSessionId: sessionId,
+						eventType: 'message',
+						role: 'user',
+						content: 'late old terminal event',
+					},
+					context,
+				),
+			).toMatchObject({ stale: true })
+			expect(
+				await call(updateSessionProcedure, { sessionId, runStart: { ...next, probe: false } }, context),
+			).toMatchObject({ runClaim: 'started' })
+			await db.update(sessions).set({ status: 'interrupt_requested' }).where(eq(sessions.id, sessionId))
 			expect(
 				await call(
 					updateSessionProcedure,
-					{ sessionId: session.id, runClaim: { ...attempt, status: 'resuming', capacity: 3, worktrees: [] } },
-					createDaemonContext(),
+					{ sessionId, status: 'running', runOwnerId: next.attemptId },
+					context,
 				),
-			).toMatchObject({ runClaim: 'claimed' })
-			expect(await start(false, randomUUID())).toMatchObject({ success: false })
-			expect(await start(false, attempt.attemptId, 2)).toMatchObject({ success: false })
-			if (scenario !== 'interrupt before probe') expect(await start(true)).toMatchObject({ runClaim: 'claimed' })
-			if (scenario === 'start') {
-				expect(await start()).toMatchObject({ success: true, runClaim: 'started' })
-				expect(await start()).toMatchObject({ success: true, runClaim: 'started' })
-				expect(await release()).toMatchObject({ success: false })
-				expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('running')
-				await db.update(sessions).set({ status: 'ready_for_input' }).where(eq(sessions.id, session.id))
-				return
-			}
-			await db.update(sessions).set({ status: 'interrupt_requested' }).where(eq(sessions.id, session.id))
-			expect(await start(true)).toMatchObject({ runClaim: 'stale' })
-			expect(await start()).toMatchObject({ runClaim: 'stale' })
-			expect(await release(randomUUID())).toMatchObject({ success: false })
-			expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe(
-				'interrupt_requested',
-			)
-			expect(await release()).toMatchObject({ success: true })
-			expect((await db.select().from(sessions).where(eq(sessions.id, session.id)))[0]?.status).toBe('interrupted')
+			).toMatchObject({ runClaim: 'stale' })
+			expect(
+				await call(
+					updateSessionProcedure,
+					{ sessionId, status: 'ready_for_input', runOwnerId: next.attemptId },
+					context,
+				),
+			).toMatchObject({ success: true })
+			expect((await db.select().from(sessions).where(eq(sessions.id, sessionId)))[0]).toMatchObject({
+				status: 'interrupted',
+				num_events: 4,
+			})
 		},
 	)
 
-	test('claims independent worktrees once and keeps conflicting or unauthorized work queued', async () => {
+	test('shares the host cap and conflicts across CodeLayer, Claude and Fold worktrees', async () => {
 		const hostId = randomUUID()
 		const owner = { organization_id: organizationId, created_by: userId, resource_owner_user_id: userId }
 		const projectId = uuidv7()
@@ -359,7 +443,12 @@ describe('daemon/sessions/update context window limit', async () => {
 		await db
 			.insert(projects)
 			.values({ ...owner, id: projectId, name: 'Admission fixtures', repositories: [source] })
-		async function createWork(branch: string, base: string, draft = false) {
+		async function createWork(
+			branch: string,
+			base: string,
+			draft = false,
+			codingAgent: 'claude' | 'fold' | 'codelayer' = 'codelayer',
+		) {
 			const workspaceId = uuidv7()
 			const repository = { ...source, defaultBranch: base, branch }
 			const path = `/tmp/admission/${workspaceId}`
@@ -397,18 +486,18 @@ describe('daemon/sessions/update context window limit', async () => {
 				status: 'ready_for_launch',
 				model: 'gpt-6.1-terra',
 				effort: 'medium',
-				coding_agent: 'codelayer',
-				provider: 'codex',
+				coding_agent: codingAgent,
+				provider: codingAgent === 'claude' ? 'anthropic' : 'codex',
 			})
-			return { row, taskId, proof: { sessionId: row.id, path, branch } }
+			return { row, codingAgent, taskId, proof: { sessionId: row.id, path, branch } }
 		}
 		const first = await createWork('first', 'main')
-		const conflict = await createWork('first', 'main')
+		const conflict = await createWork('first', 'main', false, 'fold')
 		const dependent = await createWork('dependent', 'first')
-		const second = await createWork('second', 'main')
-		const third = await createWork('third', 'main')
-		const fourth = await createWork('fourth', 'main')
-		const duplicate = await createWork('duplicate', 'main')
+		const second = await createWork('second', 'main', false, 'claude')
+		const third = await createWork('third', 'main', false, 'fold')
+		const fourth = await createWork('fourth', 'main', false, 'claude')
+		const duplicate = await createWork('duplicate', 'main', false, 'fold')
 		await db
 			.update(tasks)
 			.set({
@@ -436,6 +525,7 @@ describe('daemon/sessions/update context window limit', async () => {
 							attemptId: randomUUID(),
 							status: 'ready_for_launch',
 							numEvents: work.row.num_events,
+							codingAgent: work.codingAgent,
 							capacity,
 							writerCapacity,
 							worktrees: [work, ...peers].map(({ proof }) => proof),

@@ -74,6 +74,22 @@ afterEach(async () => {
 })
 
 describe('implementation to PR evidence', () => {
+	it('escalates a real failed check but not a dirty success or cancellation', async () => {
+		const onVerificationFailure = vi.fn()
+		await check({ command: 'echo dirty >> input', onVerificationFailure })
+		expect(onVerificationFailure).not.toHaveBeenCalled()
+		await check({ command: 'exit 2', onVerificationFailure })
+		expect(onVerificationFailure).toHaveBeenCalledTimes(1)
+		vi.mocked(runOwnedCommand).mockResolvedValueOnce({
+			exitCode: -1,
+			timedOut: false,
+			aborted: true,
+			stdout: '',
+			stderr: '',
+		})
+		await check({ onVerificationFailure })
+		expect(onVerificationFailure).toHaveBeenCalledTimes(1)
+	})
 	it('reuses successful clean exact-SHA evidence across sessions without executing again', async () => {
 		expect(await check()).toContain('"passed":true')
 		const result = await check({ allowReuse: true, session: 'describe-pr' })

@@ -149,6 +149,7 @@ export async function runSession(opts: RunSessionOptions): Promise<void> {
 			await services.orpc.sessions.update({
 				sessionId,
 				status: 'failed',
+				runOwnerId: opts.runAttempt?.attemptId,
 				errorMessage,
 			})
 		}

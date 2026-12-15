@@ -5,7 +5,7 @@ import z from 'zod/v4'
 import { runOwnedCommand } from './owned-process'
 import { executeVerification } from './verification'
 
-export const VERIFICATION_INSTRUCTIONS = `Classify each Bash call explicitly. Use execution=verification for tests, typechecks, lint, format checks, builds, or other expensive validation; execute one check per call, never shell-background checks. Use execution=ordinary for ordinary commands. Verification calls share a serial lane within this task checkout; other tools and tasks remain concurrent. Set scope to the package/path checked and finding to the current finding ID (empty if none). A new finding must change finding for every affected check. Describe PR reuses only successful clean exact-HEAD evidence with matching command, directory, scope, and finding. Dirty checks still report actual outcomes but are not reusable. Independent QA never reuses implementation evidence. Keep inner parallelism modest; use HUMANLAYER_VERIFICATION_CONCURRENCY (default 2) for runner concurrency flags. For GitHub Actions jobs confirmed to have never started because of billing, run the supported checks on the authorized host at the exact PR head and record any skipped coverage. Passing local checks support PR readiness after independent review. GitHub protections and explicit hosted verification requirements still apply.`
+export const VERIFICATION_INSTRUCTIONS = `Classify each Bash call explicitly. Use execution=verification for tests, typechecks, lint, format checks, builds, or other expensive validation; execute one check per call, never shell-background checks. Use execution=ordinary for ordinary commands. Verification calls queue across tasks when parallel admission is enabled. Other tools remain concurrent. Set scope to the package/path checked and finding to the current finding ID (empty if none). A new finding must change finding for every affected check. Describe PR reuses only successful clean exact-HEAD evidence with matching command, directory, scope, and finding. Dirty checks still report actual outcomes but are not reusable. Independent QA never reuses implementation evidence. Keep inner parallelism modest; use HUMANLAYER_VERIFICATION_CONCURRENCY (default 2) for runner concurrency flags. For GitHub Actions jobs confirmed to have never started because of billing, run the supported checks on the authorized host at the exact PR head and record any skipped coverage. Passing local checks support PR readiness after independent review. GitHub protections and explicit hosted verification requirements still apply.`
 
 export function createOwnedBashTool(options: {
 	cwd: string
@@ -13,6 +13,7 @@ export function createOwnedBashTool(options: {
 	task: string
 	session: string
 	allowReuse: boolean
+	onVerificationFailure?: () => void
 }) {
 	const configured = Number(process.env.HUMANLAYER_VERIFICATION_CONCURRENCY ?? 2)
 	const concurrency = String(Number.isInteger(configured) && configured > 0 ? configured : 2)
