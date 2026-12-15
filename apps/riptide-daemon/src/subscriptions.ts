@@ -89,6 +89,9 @@ const handleSessionFailure = async (services: DaemonServices, sessionId: string,
 	Sentry.captureException(error, {
 		tags: { error_type: 'session_subscription_unhandled', session_id: sessionId },
 	})
+	// Admitted handlers already report failures with their attempt ID. This outer
+	// subscription has no claim and must never overwrite a replacement generation.
+	if (process.env.HUMANLAYER_PARALLEL_ADMISSION === '1') return
 	try {
 		await services.orpc.sessions.update({
 			sessionId,

@@ -1,3 +1,4 @@
+import { LaunchableCodingAgentZodSchema } from '@humanlayer/schemas/coding-agent'
 import { SessionErrorReasonSchema } from '@humanlayer/schemas/zod/session/session-error-reason'
 import { SessionStatusSchema } from '@humanlayer/schemas/zod/session/session-status'
 import z from 'zod/v4'
@@ -33,8 +34,12 @@ export const UpdateSessionInputSchema = z
 		codingAgentSessionId: z.string().optional(),
 		// `lost` is derived by the API from missed heartbeats; a daemon never reports it.
 		status: SessionStatusSchema.exclude(['lost']).optional(),
+		// Fence late provider status writes against replacement sessions, even after events advance.
+		runOwnerId: z.uuid().optional(),
 		// Claim without sending `status`: an older API cannot accidentally mark it launching.
 		runClaim: RunAttempt.extend({
+			// Older daemons only claimed CodeLayer sessions.
+			codingAgent: LaunchableCodingAgentZodSchema.optional(),
 			status: z.enum(['ready_for_launch', 'waiting_for_workspace', 'resuming']),
 			capacity: z.number().int().min(0).max(3),
 			writerCapacity: z.number().int().min(1).max(3).optional(),

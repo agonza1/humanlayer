@@ -57,6 +57,7 @@ export async function handleContinueSession(
 		)
 		await services.orpc.sessions.update({
 			sessionId: session.id,
+			runOwnerId: claimed?.attempt.attemptId,
 			status: 'failed',
 			errorMessage: `The ${session.coding_agent} coding agent is not currently supported.`,
 		})
@@ -64,7 +65,8 @@ export async function handleContinueSession(
 	}
 
 	// Claude resumes through its provider session ID. CodeLayer and Fold resume from Riptide-owned state.
-	if (launchableAgent.data !== 'codelayer' && launchableAgent.data !== 'fold' && !session.coding_agent_session_id) {
+	// An interrupted admitted launch can drain a replacement before the SDK has ever initialized.
+	if (!claimed && launchableAgent.data === 'claude' && !session.coding_agent_session_id) {
 		logger.error(`Unable to continue session ${session.id} - no coding_agent_session_id is available`)
 		await services.orpc.sessions.update({
 			sessionId: session.id,
@@ -87,6 +89,7 @@ export async function handleContinueSession(
 			logger.error({ sessionId: session.id }, 'Received an invalid session from the sync collection')
 			await services.orpc.sessions.update({
 				sessionId: session.id,
+				runOwnerId: claimed?.attempt.attemptId,
 				status: 'failed',
 				errorMessage: 'Session data could not be validated before continuation.',
 			})
@@ -111,20 +114,57 @@ export async function handleContinueSession(
 			services,
 			continuationKind,
 			execute: services.executors.fold,
+			runAttempt: claimed?.attempt,
 		})
 		return
 	}
 
 	if (launchableAgent.data !== 'codelayer') {
-		const outcome = await services.daemonRuntime.runPromise(
-			Effect.gen(function* () {
-				const claudeSessions = yield* ClaudeSessions
-				return yield* claudeSessions.deliverFollowUpMessage({
-					sessionId: session.id,
-					prompt: session.prompt ?? '',
-				})
-			}),
-		)
+		const outcome = await services.daemonRuntime
+			.runPromise(
+				Effect.gen(function* () {
+					const claudeSessions = yield* ClaudeSessions
+					if (
+						claimed &&
+						(!session.coding_agent_session_id || continuationKindFor(change) === 'lost-resume')
+					) {
+						// A stale SDK process may still be producing results. Never relabel its
+						// active turn with the successor's attempt, even when its mailbox is open.
+						const stop = yield* claudeSessions.stopClaudeSession({ sessionId: session.id })
+						if (
+							stop === 'timed-out' ||
+							stop === 'already-stopping' ||
+							(yield* claudeSessions.activeSessionIds).includes(session.id)
+						)
+							return 'takeover-failed' as const
+						return 'not-active' as const
+					}
+					return yield* claudeSessions.deliverFollowUpMessage({
+						sessionId: session.id,
+						prompt: session.prompt ?? '',
+						runAttempt: claimed?.attempt,
+					})
+				}),
+			)
+			.catch((error: unknown) => {
+				if (!claimed) throw error
+				logger.error({ sessionId: session.id }, 'Claude continuation handoff failed')
+				return 'handoff-failed' as const
+			})
+		if (outcome === 'takeover-failed' || outcome === 'handoff-failed') {
+			await services.orpc.sessions.update({
+				sessionId: session.id,
+				runOwnerId: claimed?.attempt.attemptId,
+				status: 'failed',
+				errorMessage:
+					outcome === 'handoff-failed'
+						? 'Claude continuation could not be delivered.'
+						: 'Cannot resume safely while the previous Claude process is still active.',
+				errorReason: 'start_failed',
+			})
+			return
+		}
+		if (outcome === 'stale') return
 		if (outcome === 'accepted') {
 			logger.info(`Sent follow-up message to live Claude session ${session.id}`)
 			return
@@ -133,7 +173,7 @@ export async function handleContinueSession(
 	}
 
 	// Update status to running before continuing through a persisted resume.
-	// An admitted CodeLayer executor owns this transition after it subscribes to interrupts.
+	// An admitted executor owns this transition after it subscribes to interrupts.
 	if (!claimed) {
 		await markSessionRunningBeforeDelivery()
 		logger.info(`Marked session ${session.id} as running and continuing`)
@@ -145,6 +185,7 @@ export async function handleContinueSession(
 		logger.error({ sessionId: session.id }, 'Received an invalid session from the sync collection')
 		await services.orpc.sessions.update({
 			sessionId: session.id,
+			runOwnerId: claimed?.attempt.attemptId,
 			status: 'failed',
 			errorMessage: 'Session data could not be validated before continuation.',
 		})
@@ -164,6 +205,7 @@ export async function handleContinueSession(
 			resumeSessionId: session.coding_agent_session_id ?? undefined,
 			services,
 			execute: services.executors.claude,
+			runAttempt: claimed?.attempt,
 		})
 	}
 }

@@ -121,6 +121,7 @@ export async function executeVerification(input: {
 	task: string
 	session: string
 	allowReuse: boolean
+	onVerificationFailure?: () => void
 	workspace?: string
 	dependencies?: 'humanlayer-bun'
 }): Promise<string> {
@@ -246,6 +247,9 @@ export async function executeVerification(input: {
 				signal: input.signal,
 				confirmChildrenExited: !!retireDependencies,
 			})
+			// A dirty checkout invalidates reuse but does not make a successful check fail.
+			if (!result.aborted && !input.signal.aborted && (result.exitCode !== 0 || result.timedOut))
+				input.onVerificationFailure?.()
 			if (
 				retireDependencies &&
 				result.exitCode === 0 &&

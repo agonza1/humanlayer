@@ -339,6 +339,63 @@ describe('executeCodelayer interrupt handling', () => {
 		},
 	)
 
+	test('retains the claim until interrupted tools settle after a stream failure', async () => {
+		const session = createTestSession({ coding_agent: 'codelayer' })
+		const services = createServices()
+		const interruptState = await createTestInterruptState()
+		const runAttempt = { attemptId: crypto.randomUUID(), numEvents: 0 }
+		const result = Promise.withResolvers<ReturnType<typeof defaultRunResult>>()
+		const stopped = Promise.withResolvers<void>()
+		mockSessionsUpdate.mockImplementationOnce(async () => ({
+			success: true,
+			transactionId: 'mock',
+			runClaim: 'started',
+		}))
+		mockCreateCodelayerAgent.mockResolvedValueOnce({
+			run: vi.fn((options?: { signal: AbortSignal }) => {
+				options?.signal.addEventListener('abort', () => stopped.resolve())
+				return { ...createAgentRun(), result: result.promise }
+			}),
+		})
+		mockProcessCodelayerEvents.mockImplementationOnce(async () => {
+			await Effect.runPromise(interruptState.markInterrupted('queued follow-up'))
+			throw new Error('fixture stream closed')
+		})
+		const running = executeCodelayer({ session, services, interruptState, runAttempt })
+		await stopped.promise
+		try {
+			expect(mockSessionsUpdate).toHaveBeenCalledTimes(1)
+		} finally {
+			result.resolve({ ...defaultRunResult(), finishReason: 'interrupted' })
+			await running
+		}
+		expect(mockSessionsUpdate).toHaveBeenLastCalledWith({
+			sessionId: session.id,
+			runOwnerId: runAttempt.attemptId,
+			status: 'interrupted',
+		})
+		expect(mockRunSession).not.toHaveBeenCalled()
+	})
+	test('does not send a prompt interrupted during the start acknowledgement', async () => {
+		const session = createTestSession({ coding_agent: 'codelayer' })
+		const services = createServices()
+		const interruptState = await createTestInterruptState()
+		const runAttempt = { attemptId: crypto.randomUUID(), numEvents: 0 }
+		mockSessionsUpdate.mockImplementationOnce(async () => {
+			await Effect.runPromise(interruptState.markInterrupted(null))
+			return { success: true, transactionId: 'fixture', runClaim: 'started' }
+		})
+		const run = vi.fn(() => createAgentRun())
+		mockCreateCodelayerAgent.mockResolvedValueOnce({ run })
+		await executeCodelayer({ session, services, interruptState, runAttempt })
+		expect(run).not.toHaveBeenCalled()
+		expect(mockSessionsUpdate).toHaveBeenLastCalledWith({
+			sessionId: session.id,
+			runOwnerId: runAttempt.attemptId,
+			status: 'interrupted',
+		})
+	})
+
 	test('does not launch an agent after daemon shutdown has started', async () => {
 		const session = createTestSession({ id: 'session-1', prompt: 'initial prompt' })
 		const services = createServices()
