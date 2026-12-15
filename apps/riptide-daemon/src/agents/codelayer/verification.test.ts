@@ -197,7 +197,24 @@ describe('implementation to PR evidence', () => {
 })
 
 describe('verification lane', () => {
+	afterEach(() => {
+		vi.unstubAllEnvs()
+	})
+	it('queues verifications from three independent coding tasks on a parallel daemon', async () => {
+		vi.stubEnv('HUMANLAYER_PARALLEL_ADMISSION', '1')
+		const signal = new AbortController().signal
+		const events: string[] = []
+		const verify = (key: string) =>
+			serialVerification(key, signal, async () => {
+				events.push(key)
+				await delay(5)
+				events.push(key)
+			})
+		await Promise.all(['a', 'b', 'c'].map(verify))
+		expect(events).toEqual(['a', 'a', 'b', 'b', 'c', 'c'])
+	})
 	it('bounds same-checkout concurrency while allowing independent tasks', async () => {
+		vi.stubEnv('HUMANLAYER_PARALLEL_ADMISSION', '0')
 		let active = 0
 		let maximum = 0
 		const signal = new AbortController().signal

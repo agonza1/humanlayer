@@ -23,21 +23,32 @@ export interface RunScope {
 	taskId: string | null
 	workspaceId: string | null
 	worktree: string | null
-	deliverable: string | null
+	deliverables: readonly string[]
+	name: string | null
 	repositories: readonly { repositoryIdentity: string; branch: string; defaultBranch: string }[]
 	writer: boolean
+}
+
+function ticketKey(value: string) {
+	const key = value.trim().toLowerCase()
+	if (!/^https?:\/\//.test(key)) return key
+	return key
+		.replace(/[?#].*$/, '')
+		.replace(/\/+$/, '')
+		.replace(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)(?:\/.*)?$/, '$1#$2')
 }
 
 export function sessionRunWait(
 	candidate: RunScope,
 	active: readonly RunScope[],
 	capacity: number,
+	writerCapacity = 2, // Legacy daemons have no memory pressure signal.
 ): SessionRunWait | null {
 	if (active.length >= capacity) return 'worker-limit'
-	if (candidate.writer && active.filter((run) => run.writer).length >= 2) return 'writer-limit'
+	if (candidate.writer && active.filter((run) => run.writer).length >= writerCapacity) return 'writer-limit'
 	for (const other of active) {
 		if (candidate.taskId && candidate.taskId === other.taskId) return 'task-conflict'
-		if (candidate.deliverable && candidate.deliverable === other.deliverable) return 'dependency-conflict'
+		if (candidate.deliverables.some((key) => other.deliverables.includes(key))) return 'dependency-conflict'
 		if (candidate.workspaceId && candidate.workspaceId === other.workspaceId) return 'checkout-conflict'
 		if (!candidate.worktree || !other.worktree) return 'unknown-scope'
 		if (
@@ -51,6 +62,7 @@ export function sessionRunWait(
 			for (const peer of other.repositories) {
 				if (repo.repositoryIdentity.toLowerCase() !== peer.repositoryIdentity.toLowerCase()) continue
 				if (repo.branch === peer.branch) return 'checkout-conflict'
+				if (candidate.name && candidate.name === other.name) return 'task-conflict'
 				if (repo.branch === peer.defaultBranch || peer.branch === repo.defaultBranch)
 					return 'dependency-conflict'
 			}
@@ -70,6 +82,7 @@ export async function checkSessionRunAdmission(
 		sessionId: string
 		hostId: string
 		capacity: number
+		writerCapacity?: number
 		worktrees: readonly { sessionId: string; path: string; branch: string }[]
 	},
 ) {
@@ -86,7 +99,11 @@ export async function checkSessionRunAdmission(
 				delivery: tasks.automatic_delivery,
 				draft: tasks.is_draft,
 				archived: tasks.archived,
-				ticket: sql<string | null>`coalesce(${tasks.external_task_id}, ${tasks.ticket_url})`,
+				externalId: tasks.external_task_id,
+				ticketUrl: tasks.ticket_url,
+				ticketId: tasks.ticket_id,
+				ticketRepository: tasks.ticket_repository_full_name,
+				name: tasks.name,
 				organizationId: sessions.organization_id,
 				repositories: workspaces.repositories,
 				materialized: sql<boolean>`exists (select 1 from ${placement} where
@@ -126,7 +143,16 @@ export async function checkSessionRunAdmission(
 			)
 				? posix.normalize(row.worktree).replace(/\/$/, '').normalize().toLowerCase()
 				: null,
-		deliverable: row.ticket && `${row.organizationId}:${row.ticket}`,
+		name: row.name?.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase() || null,
+		deliverables: [
+			row.externalId,
+			row.ticketUrl,
+			row.ticketId && row.ticketRepository
+				? row.ticketRepository + '#' + row.ticketId.replace(/^#/, '')
+				: row.ticketId,
+		]
+			.filter((value): value is string => !!value?.trim())
+			.map((value) => row.organizationId + ':' + ticketKey(value)),
 		repositories: row.repositories ?? [],
 		// Independent QA still has tools for local verification. Only the existing
 		// tool-free diagnosis is proven not to be able to write outside its report.
@@ -136,5 +162,5 @@ export async function checkSessionRunAdmission(
 			row.labels?.some((label) => label.name === DELIVERY_DIAGNOSIS_LABEL)
 		),
 	})
-	return sessionRunWait(toScope(candidate), active.map(toScope), input.capacity)
+	return sessionRunWait(toScope(candidate), active.map(toScope), input.capacity, input.writerCapacity)
 }

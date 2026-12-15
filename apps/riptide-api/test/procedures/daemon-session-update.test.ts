@@ -36,12 +36,18 @@ test('a tool-free worker shares the three-worker cap but not the writer cap', ()
 		taskId: branch,
 		workspaceId: branch,
 		worktree: `/workspace/${branch}`,
-		deliverable: null,
+		deliverables: [],
+		name: branch,
 		repositories: [{ repositoryIdentity: 'github.com/test/work', branch, defaultBranch: 'main' }],
 		writer,
 	})
 	const writers = [scope('first'), scope('second')]
 	const diagnosis = scope('diagnosis', false)
+	expect(sessionRunWait(scope('third'), writers, 3)).toBe('writer-limit')
+	expect(sessionRunWait(scope('third'), writers, 3, 3)).toBeNull()
+	expect(sessionRunWait(scope('third'), writers, 2, 3)).toBe('worker-limit')
+	expect(sessionRunWait(scope('third'), writers.slice(0, 1), 3, 1)).toBe('writer-limit')
+	expect(sessionRunWait({ ...scope('third'), name: 'first' }, writers, 3, 3)).toBe('task-conflict')
 	expect(sessionRunWait(diagnosis, writers, 3)).toBeNull()
 	expect(sessionRunWait(scope('another', false), [...writers, diagnosis], 3)).toBe('worker-limit')
 	expect(sessionRunWait({ ...diagnosis, taskId: 'first' }, writers, 3)).toBe('task-conflict')
@@ -394,20 +400,33 @@ describe('daemon/sessions/update context window limit', async () => {
 				coding_agent: 'codelayer',
 				provider: 'codex',
 			})
-			return { row, proof: { sessionId: row.id, path, branch } }
+			return { row, taskId, proof: { sessionId: row.id, path, branch } }
 		}
 		const first = await createWork('first', 'main')
 		const conflict = await createWork('first', 'main')
 		const dependent = await createWork('dependent', 'first')
 		const second = await createWork('second', 'main')
 		const third = await createWork('third', 'main')
+		const fourth = await createWork('fourth', 'main')
+		const duplicate = await createWork('duplicate', 'main')
+		await db
+			.update(tasks)
+			.set({
+				ticket_url: 'https://github.com/Test/Admission/issues/42/?q=x#comment',
+				external_task_id: 'alternate-id',
+			})
+			.where(eq(tasks.id, first.taskId))
+		await db
+			.update(tasks)
+			.set({ ticket_repository_full_name: 'test/admission', ticket_id: '42' })
+			.where(eq(tasks.id, duplicate.taskId))
 		const draft = await createWork('draft', 'main', true)
 		const context = () =>
 			createMockDaemonContext({
 				auth: createMockDaemonAuth({ userId, organizationId, hostId }),
 				services: { db, dbReadReplica: db },
 			})
-		const claim = async (work: typeof first, peers: (typeof first)[] = [], capacity = 3) =>
+		const claim = async (work: typeof first, peers: (typeof first)[] = [], capacity = 3, writerCapacity?: number) =>
 			(
 				await call(
 					updateSessionProcedure,
@@ -418,6 +437,7 @@ describe('daemon/sessions/update context window limit', async () => {
 							status: 'ready_for_launch',
 							numEvents: work.row.num_events,
 							capacity,
+							writerCapacity,
 							worktrees: [work, ...peers].map(({ proof }) => proof),
 						},
 					},
@@ -434,6 +454,9 @@ describe('daemon/sessions/update context window limit', async () => {
 		expect(await claim(second, [first], 1)).toBe('worker-limit')
 		expect(await claim(second, [first])).toBe('claimed')
 		expect(await claim(third, [first, second])).toBe('writer-limit')
+		expect(await claim(duplicate, [first, second], 3, 3)).toBe('dependency-conflict')
+		expect(await claim(third, [first, second], 3, 3)).toBe('claimed')
+		expect(await claim(fourth, [second, third], 3, 3)).toBe('worker-limit')
 		expect((await db.select().from(sessions).where(eq(sessions.id, second.row.id)))[0]).toMatchObject({
 			status: 'launching',
 			model: second.row.model,
@@ -441,7 +464,7 @@ describe('daemon/sessions/update context window limit', async () => {
 			permissions_mode: 'default',
 		})
 		await call(updateSessionProcedure, { sessionId: first.row.id, status: 'interrupted' }, { context: context() })
-		expect(await claim(third, [second])).toBe('claimed')
+		expect(await claim(fourth, [second, third], 3, 3)).toBe('claimed')
 		await db.update(sessions).set({ archived: true }).where(eq(sessions.id, dependent.row.id))
 		expect(await claim(dependent, [second, third])).toBe('stale')
 	})
