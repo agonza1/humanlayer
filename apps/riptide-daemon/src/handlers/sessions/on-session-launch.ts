@@ -24,6 +24,7 @@ import type { SessionChangeMessage } from '@/collections/types'
 import { workspaceSetupStateAllowsSessionLaunch } from '@/lib/workspace/ledger'
 import logger from '@/logger'
 
+import { claimSessionRun, usesSessionRunAdmission } from './claim-session-run'
 import { observeLocalManagedRouting } from './local-routing-shadow'
 
 /**
@@ -99,16 +100,17 @@ export async function handleLaunchSession(
 	change: SessionLaunchChange,
 	services: DaemonServices,
 	workspaceLaunchGate?: WorkspaceLaunchGate,
+	signal?: AbortSignal,
 ) {
-	const session = change.value
-	if (!shouldLaunchSession(change)) return
+	let session = change.value
+	if (!shouldLaunchSession(change) || session.archived) return
 	if (services.automationTargetSessionId !== undefined && session.id !== services.automationTargetSessionId) return
 	const task =
 		session.task_id === null
 			? undefined
 			: services.collections.tasks.toArray.find((candidate) => candidate.id === session.task_id)
 	if (session.task_id !== null) {
-		if (task === undefined) return
+		if (task === undefined || task.is_draft || task.archived) return
 		if (workspaceLaunchGate === undefined && task.workspace_spec != null) return
 	}
 
@@ -125,6 +127,11 @@ export async function handleLaunchSession(
 		)
 		return
 	}
+
+	const admission = usesSessionRunAdmission(session.coding_agent)
+	const claimed = admission ? await claimSessionRun({ session, services, signal }) : undefined
+	if (admission && !claimed) return
+	if (claimed) session = claimed.session
 
 	// Parse the agent against the set the daemon can actually run. Anything outside it — opencode
 	// today — is rejected here until its execution path lands. See
@@ -143,10 +150,9 @@ export async function handleLaunchSession(
 	}
 
 	// Update status to launching before starting
-	await services.orpc.sessions.update({
-		sessionId: session.id,
-		status: 'launching',
-	})
+	if (!admission) {
+		await services.orpc.sessions.update({ sessionId: session.id, status: 'launching' })
+	}
 	const launchingMessage = `Marked session ${session.id} as launching`
 	if (session.task_id === null) {
 		logger.info(launchingMessage)
@@ -207,5 +213,5 @@ export async function handleLaunchSession(
 	}
 
 	if (task && services.automationTargetSessionId === undefined) observeLocalManagedRouting(task, session)
-	await runSession({ session: typedSession, forkMeta, services, execute })
+	await runSession({ session: typedSession, forkMeta, services, execute, runAttempt: claimed?.attempt })
 }

@@ -32,6 +32,7 @@ import z from 'zod/v4'
 
 import { hostModelCatalogSnapshot } from '@/effects/services/host-model-catalog/host-model-catalog.service'
 import { resolveSessionWorkspaceView } from '@/effects/services/task-workspace-context/resolve-session-workspace-view'
+import { startAdmittedRun } from '@/handlers/sessions/claim-session-run'
 import { Sentry } from '@/instrument'
 import { getArtifactSymlinkPath, setupArtifactPaths } from '@/lib/artifact-paths'
 import { loadConfiguredRepoContext } from '@/lib/configured-repos/service'
@@ -155,7 +156,7 @@ async function resolveRiptideModel(
 	return resolveModel(provider, modelId, context)
 }
 
-async function diagnoseDeliveryBlocker({ session, services, interruptState }: SessionContext) {
+async function diagnoseDeliveryBlocker({ session, services, interruptState, runAttempt }: SessionContext) {
 	const task = services.collections.tasks.toArray.find((candidate) => candidate.id === session.task_id)
 	const delivery = decodeDelivery(task?.automatic_delivery)
 	if (
@@ -192,8 +193,13 @@ async function diagnoseDeliveryBlocker({ session, services, interruptState }: Se
 		closeInputStream: undefined,
 		sessionsCollection: services.collections.sessions,
 	})
+	// A rejected start already released the claim and may have advanced queued work.
+	let started = !runAttempt
 	try {
-		await services.orpc.sessions.update({ sessionId: session.id, status: 'running' })
+		if (runAttempt) {
+			started = await startAdmittedRun(services, session.id, runAttempt)
+			if (!started || controller.signal.aborted) return
+		} else await services.orpc.sessions.update({ sessionId: session.id, status: 'running' })
 		const model = await resolveRiptideModel('codex', DELIVERY_DIAGNOSIS_MODEL)
 		const { output, usage } = await generateText({
 			model,
@@ -245,7 +251,7 @@ async function diagnoseDeliveryBlocker({ session, services, interruptState }: Se
 		if (!controller.signal.aborted) throw new Error('GPT-6.2 Sol high could not complete the blocker diagnosis.')
 	} finally {
 		unsubscribe()
-		if (controller.signal.aborted && !services.shutdown.isDaemonShuttingDown())
+		if (started && controller.signal.aborted && !services.shutdown.isDaemonShuttingDown())
 			await services.orpc.sessions.update({ sessionId: session.id, status: 'interrupted' })
 	}
 }
@@ -713,11 +719,7 @@ export async function executeCodelayer(
 
 	logger.debug({ sessionId: session.id, hasArtifactSyncHooks }, 'CodeLayer agent created successfully')
 
-	// Update status to running
-	await services.orpc.sessions.update({
-		sessionId: session.id,
-		status: 'running',
-	})
+	if (!ctx.runAttempt) await services.orpc.sessions.update({ sessionId: session.id, status: 'running' })
 
 	// Load existing state if resuming/forking, otherwise start fresh
 	let initialState: AgentState
@@ -797,6 +799,7 @@ export async function executeCodelayer(
 			sessionsCollection: services.collections.sessions,
 		})
 
+		if (ctx.runAttempt && !(await startAdmittedRun(services, session.id, ctx.runAttempt))) return
 		run = agent.run({
 			state: initialState,
 			signal: AbortSignal.any([controller.signal, shutdownSignal]),

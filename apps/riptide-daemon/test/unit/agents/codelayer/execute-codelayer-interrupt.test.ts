@@ -1,11 +1,12 @@
 import { startState, userMessage } from '@humanlayer/agentlayer-core'
-import { Effect } from 'effect'
+import { DELIVERY_DIAGNOSIS_LABEL, DELIVERY_DIAGNOSIS_MODEL } from '@humanlayer/schemas/zod/automatic-delivery'
+import { Effect, Option } from 'effect'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import type { DaemonServices } from '../../../../src/agents/claudecode/types'
 import { createInterruptState } from '../../../../src/agents/shared/interrupt-state.service'
 import { createMockDaemonServices } from '../../../helpers/create-mock-daemon-services'
-import { createTestSession } from '../../../helpers/session-fixtures'
+import { createTestSession, makeSessionChange } from '../../../helpers/session-fixtures'
 
 const { mockCaptureException } = vi.hoisted(() => ({ mockCaptureException: vi.fn(() => {}) }))
 
@@ -191,6 +192,97 @@ describe('executeCodelayer interrupt handling', () => {
 		mockCaptureException.mockClear()
 		mockProcessCodelayerEvents.mockClear()
 		mockRunResultOverride = undefined
+	})
+
+	test('does not interrupt queued work after losing diagnosis admission during interrupt-and-send', async () => {
+		const services = createServices()
+		const session = createTestSession({
+			task_id: '00000000-0000-4000-8000-000000000003',
+			coding_agent: 'codelayer',
+			provider: 'codex',
+			model: DELIVERY_DIAGNOSIS_MODEL,
+			effort: 'high',
+			prompt: 'Explain blocker',
+			status: 'launching',
+			labels: [{ name: DELIVERY_DIAGNOSIS_LABEL, title: 'Diagnosis' }],
+		})
+		const runAttempt = { attemptId: '00000000-0000-4000-8000-000000000004', numEvents: session.num_events }
+		vi.spyOn(services.daemonRuntime, 'runPromise').mockResolvedValueOnce(
+			Option.some({
+				codex: {
+					status: 'ok',
+					models: [{ value: DELIVERY_DIAGNOSIS_MODEL, hidden: false, effortLevels: ['high'] }],
+				},
+			}),
+		)
+		const delivery = {
+			version: 1,
+			authorizedBy: session.resource_owner_user_id,
+			authorizedAt: 1,
+			mode: 'pr-only',
+			hostId: session.host_id,
+			sourceSessionId: session.task_id,
+			targets: [{ repository: 'test/repo', branch: 'test', base: 'main', directory: '/tmp' }],
+			policyAcknowledgement: 'approved',
+			phase: 'attention',
+			passes: 1,
+			recoveryAttempts: 1,
+			managedSessionId: session.id,
+			managedAt: 1,
+			deliverySessionIds: [session.id],
+			workRevision: 'test',
+			heads: [],
+			reviews: [],
+			attention: 'blocked',
+			lease: null,
+		}
+		let deliverInterrupt: (() => Promise<void>) | undefined
+		const unsubscribe = vi.fn()
+		const collections = {
+			...services.collections,
+			tasks: { toArray: [{ id: session.task_id, automatic_delivery: delivery }] },
+			sessions: {
+				subscribeChanges: (callback: (changes: ReturnType<typeof makeSessionChange>[]) => Promise<void>) => {
+					deliverInterrupt = () =>
+						callback([
+							makeSessionChange({
+								type: 'update',
+								previousValue: session,
+								value: { ...session, status: 'interrupt_requested', prompt: 'Next request' },
+							}),
+						])
+					return { unsubscribe }
+				},
+			},
+		} as unknown as DaemonServices['collections']
+		const update = vi.fn<DaemonServices['orpc']['sessions']['update']>(async (input) => {
+			if (input.runStart) {
+				if (!deliverInterrupt) throw new Error('Missing interrupt subscription')
+				await deliverInterrupt()
+				return { success: false, transactionId: 'cancel', runClaim: 'stale' }
+			}
+			return { success: true, transactionId: 'next-request' }
+		})
+		try {
+			await executeCodelayer({
+				session,
+				runAttempt,
+				services: {
+					...services,
+					collections,
+					orpc: { ...services.orpc, sessions: { ...services.orpc.sessions, update } },
+				},
+				interruptState: await createTestInterruptState(),
+			})
+			expect(update.mock.calls.map(([input]) => input)).toEqual([
+				{ sessionId: session.id, runStart: { ...runAttempt, probe: false } },
+				{ sessionId: session.id, runRelease: { ...runAttempt, claimed: true } },
+			])
+			expect(unsubscribe).toHaveBeenCalledOnce()
+			expect(mockResolveModel).not.toHaveBeenCalled()
+		} finally {
+			await services.daemonRuntime.dispose()
+		}
 	})
 
 	test.each([

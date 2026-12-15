@@ -9,6 +9,8 @@ import { ClaudeSessions } from '@/effects/services/claude-sessions/claude-sessio
 import { foldAdmissionPolicyFor } from '@/effects/services/fold-sessions/fold-session-executor'
 import logger from '@/logger'
 
+import { claimSessionRun, usesSessionRunAdmission } from './claim-session-run'
+
 /**
  * Determine if we should treat an event as a session continuation
  */
@@ -33,9 +35,17 @@ export function continuationKindFor(change: SessionChangeMessage): SessionContin
  * Handler for when a session should be continued.
  * Receives DaemonServices via dependency injection from subscriptions.ts.
  */
-export async function handleContinueSession(change: SessionChangeMessage, services: DaemonServices) {
-	const session = change.value
-	if (services.automationTargetSessionId !== undefined && session.id !== services.automationTargetSessionId) return
+export async function handleContinueSession(
+	change: SessionChangeMessage,
+	services: DaemonServices,
+	signal?: AbortSignal,
+) {
+	const requested = change.value
+	if (services.automationTargetSessionId !== undefined && requested.id !== services.automationTargetSessionId) return
+	const admission = usesSessionRunAdmission(requested.coding_agent)
+	const claimed = admission ? await claimSessionRun({ session: requested, services, signal }) : undefined
+	if (admission && !claimed) return
+	const session = claimed?.session ?? requested
 
 	// Parse the agent against the set the daemon can actually run. Anything outside it — opencode
 	// today — is rejected until its execution path lands. See
@@ -123,8 +133,11 @@ export async function handleContinueSession(change: SessionChangeMessage, servic
 	}
 
 	// Update status to running before continuing through a persisted resume.
-	await markSessionRunningBeforeDelivery()
-	logger.info(`Marked session ${session.id} as running and continuing`)
+	// An admitted CodeLayer executor owns this transition after it subscribes to interrupts.
+	if (!claimed) {
+		await markSessionRunningBeforeDelivery()
+		logger.info(`Marked session ${session.id} as running and continuing`)
+	}
 
 	// Dispatch based on coding_agent
 	const typedSession = parseSessionForExecution(session)
@@ -143,6 +156,7 @@ export async function handleContinueSession(change: SessionChangeMessage, servic
 			resumeSessionId: session.id,
 			services,
 			execute: services.executors.codelayer,
+			runAttempt: claimed?.attempt,
 		})
 	} else {
 		await runSession({
