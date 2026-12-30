@@ -3,9 +3,11 @@ import { organizations } from '@humanlayer/db/tables/organizations'
 import { eq, type SQL, sql } from 'drizzle-orm'
 import { Effect } from 'effect'
 
+import { admitBacklog } from '../../../effects/project-workspace/backlog'
 import { mapPostgresErrorToResponse } from '../../../effects/services/postgres/error-mapping'
 import { PostgresDb } from '../../../effects/services/postgres/postgres-db.service'
 import { Sentry } from '../../../instrument'
+import { isBillingEnforcementEnabled } from '../../../lib/environment'
 import { effectOrpcDaemonBase } from '../../effect-base'
 
 export const heartbeatEffectProcedure = effectOrpcDaemonBase.hosts.heartbeat.effect(function* ({
@@ -143,5 +145,19 @@ export const heartbeatEffectProcedure = effectOrpcDaemonBase.hosts.heartbeat.eff
 			}),
 		)
 
+	const config = process.env.HUMANLAYER_BACKLOG
+	if (
+		config &&
+		!ephemeral &&
+		!update &&
+		!result.updateRequest &&
+		(process.env.SENTRY_ENVIRONMENT ?? 'local') === 'local' &&
+		!isBillingEnforcementEnabled()
+	) {
+		yield* admitBacklog({ organizationId, userId, hostId }, config).pipe(
+			Effect.timeout('3 seconds'),
+			Effect.catchCause(() => Effect.logWarning('Backlog admission failed')),
+		)
+	}
 	return result
 })
