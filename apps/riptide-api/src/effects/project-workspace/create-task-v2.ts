@@ -47,6 +47,9 @@ import { ensureWorkspacePlacementWithExecutor } from './workspace-placement'
 export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(function* (
 	input: CreateTaskV2Input & {
 		readonly actor: ProjectActorContext
+		readonly checkBacklog?: (
+			tx: PostgresTransaction,
+		) => Effect.Effect<boolean, import('../services/postgres/postgres-db.errors').PostgresDbQueryError>
 		readonly importedTicket?: PreparedTicketArtifactBundle
 	},
 ) {
@@ -186,6 +189,8 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 				existingTask?.resource_owner_user_id === input.actor.userId &&
 				existingTask.is_draft &&
 				!existingTask.archived
+			if (input.checkBacklog && (!promotableDraft || !(yield* input.checkBacklog(transaction))))
+				return yield* new ProjectLocationInvalid({ message: 'Draft no longer eligible for backlog launch' })
 			if (existingTask && !promotableDraft) {
 				const txId = yield* getTransactionId(transaction)
 				return { result: 'already-exists' as const, transactionId: txId, taskId, workspaceId, sessionId }

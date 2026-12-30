@@ -22,6 +22,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 
 import { lockDeliveryTask } from '../../src/db/automatic-delivery'
 import { enrollProjectDelivery } from '../../src/db/project-delivery'
+import { admitBacklog, clearRequirements } from '../../src/effects/project-workspace/backlog'
 import {
 	type GenerateSessionTitleInput,
 	SessionTitleGeneration,
@@ -156,6 +157,78 @@ describe('tasks v2 create', () => {
 		}
 		return { organizationId, userId, hostId, projectId, context: createMockApiContext({ auth, services }) }
 	}
+
+	test.each([
+		['Fix this', false],
+		['Acceptance criteria: TBD after we discuss', false],
+		['Which format?\nAcceptance criteria: export includes the total', false],
+		['## Acceptance criteria\n- Export includes the total', true],
+	] as const)('backlog clarity check for %s', (text, expected) => {
+		expect(clearRequirements(text)).toBe(expected)
+	})
+
+	test.each([
+		['spec', 'oneshot', true, 'Research and design', false],
+		['develop', 'oneshot', false, 'Research and design', false],
+		['develop', 'rpi', true, 'Research, design and implement', false],
+		['develop', 'oneshot', true, 'Research, design and implement', true],
+		['develop', 'oneshot', true, 'Implement and verify', false],
+	] as const)('idle backlog %s %s implementation=%s %s', async (mode, workflow, implement, title, unresolved) => {
+		const { organizationId, userId, hostId, projectId } = await setupActor()
+		const host = { organizationId, userId, hostId }
+		const config = JSON.stringify({ ...host, projects: { [projectId]: mode } })
+		const run = () => runtime!.runPromise(admitBacklog(host, config))
+		const id = uuidv7()
+		const draft = {
+			id,
+			organization_id: organizationId,
+			project_id: projectId,
+			created_by: userId,
+			resource_owner_user_id: userId,
+			is_draft: true,
+			name: 'Export totals',
+			workflow_type: workflow,
+			ticket_description: unresolved
+				? 'Which currency?\nAcceptance criteria: export includes the total'
+				: 'Include total in CSV.\nAcceptance criteria: export includes the total',
+			auto_advance_plan_to_worktree: implement,
+			auto_advance_worktree_to_implementation: implement,
+		}
+		await db.update(projects).set({ delivery_mode: 'pr-only' }).where(eq(projects.id, projectId))
+		await db.insert(tasks).values(draft)
+		expect(await run()).toBeUndefined()
+		await db
+			.update(tasks)
+			.set({ auto_advance_questions_to_research: true, auto_advance_research_to_design: true })
+			.where(eq(tasks.id, id))
+		expect(await runtime!.runPromise(admitBacklog({ ...host, hostId: 'other' }, config))).toBeUndefined()
+		await Promise.all([run(), run()])
+		const launched = await db.select().from(sessions).where(eq(sessions.task_id, id))
+		expect(launched).toHaveLength(1)
+		const [promoted] = await db.select().from(tasks).where(eq(tasks.id, id))
+		expect(promoted?.is_draft).toBe(false)
+		expect(promoted?.delivery_snapshot).toMatchObject({ mode: title === 'Research and design' ? 'off' : 'pr-only' })
+		expect(launched[0]).toMatchObject({
+			title,
+			host_id: hostId,
+			status: 'ready_for_launch',
+			coding_agent: 'codelayer',
+		})
+		expect(launched[0]?.prompt).toContain(
+			title === 'Implement and verify' ? 'only after confirming' : 'mandatory before implementation',
+		)
+		if (title === 'Research and design') expect(launched[0]?.prompt).toContain('Do not implement')
+		const next = uuidv7()
+		await db.insert(tasks).values({
+			...draft,
+			name: 'Second task',
+			id: next,
+			auto_advance_questions_to_research: true,
+			auto_advance_research_to_design: true,
+		})
+		expect(await run()).toBeUndefined()
+		expect(await db.select().from(sessions).where(eq(sessions.task_id, next))).toEqual([])
+	})
 
 	async function setupCollaborator(actor: Awaited<ReturnType<typeof setupActor>>) {
 		const userId = `user-${uuidv7()}`

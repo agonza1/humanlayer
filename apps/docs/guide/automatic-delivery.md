@@ -10,6 +10,24 @@ In **PR with manual merge** mode, you merge the PR. HumanLayer confirms the merg
 
 Review is bounded to three passes across changed heads and restarts. A fresh managed session uses an existing automatic review when available, otherwise independent local QA. Related P0/P1/P2 findings return to the existing branches for repair. Unrelated P2/P3 findings stay in the evidence for follow-up. Unrelated urgent findings, failed or uncertain reviews and exhausted budgets stop for attention. One managed diagnostic recovery session reports the remaining blocker; it cannot reset the budget or override a human checkpoint.
 
+## Local To Do pickup
+
+The local API can launch one opted-in project draft when the designated host has no queued or occupied sessions. It uses the existing heartbeat, CodeLayer and project workspace launcher. No model runs to poll the board. Leave `HUMANLAYER_BACKLOG` unset to keep this off. To enable it for a local Projects V2 owner, set the API environment variable to JSON with the actual IDs and restart the local API.
+
+```json
+{"organizationId":"<organization UUID>","userId":"<owner ID>","hostId":"<host ID>","projects":{"<project UUID>":"spec","<another project UUID>":"develop"}}
+```
+
+Review existing drafts before enabling a project. Only the owner's self-contained drafts with a description and **both** research flags enabled qualify. Linked provider imports, existing workspaces, artifacts, prior sessions, attention records and active duplicates stay out. To enroll a draft for specification, run
+
+```sh
+humanlayer --dev api tasks update --task-id "$TASK_ID" --auto-advance-questions-to-research true --auto-advance-research-to-design true
+```
+
+For an approved implementation in a `develop` project, include **both** `--auto-advance-plan-to-worktree true` and `--auto-advance-worktree-to-implementation true` in that same update. Otherwise pickup stops at a local specification. Disable either research flag before pickup to withdraw the draft. Changing the policy does not cancel a launched session.
+
+The first session handles the enrolled steps together. It must research and write a design before coding unless the owner explicitly chose `--workflow-type oneshot`, supplied an **Acceptance criteria** section with a concrete check and the worker confirms clarity. The initial text check only filters obvious uncertainty. The worker must ask one concise question and stop if a decision is missing. These are worker instructions, not independent artifact verification. Development inherits the existing project delivery default, including manual merge or delivery off. Pickup grants no deployment permission.
+
 ## Project defaults
 
 In Settings → Projects, choose **Delivery default** on your project:
