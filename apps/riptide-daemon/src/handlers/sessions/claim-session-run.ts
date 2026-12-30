@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto'
 import { lstat, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { setTimeout } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 import { SESSION_RUN_OCCUPIED_STATUSES } from '@humanlayer/riptide-api-contract/daemon/sessions/update'
@@ -14,6 +13,8 @@ import type { SessionChangeMessage } from '@/collections/types'
 import { sessionCapacity } from '@/lib/memory-pressure'
 import { storageAdmission } from '@/lib/storage-pressure'
 import logger from '@/logger'
+
+import { admissionQueue, capacityFull, retryAdmission } from './admission-queue'
 
 const git = promisify(execFile)
 const occupiedStatuses = new Set<string>(SESSION_RUN_OCCUPIED_STATUSES)
@@ -68,7 +69,7 @@ export async function claimSessionRun(input: {
 	const hasInterrupt = (row: SessionChangeMessage['value'] | undefined) =>
 		row?.status === 'interrupt_requested' && !row.archived && row.num_events === session.num_events
 	let lastWait: string | undefined
-	while (!signal.aborted) {
+	return admissionQueue(services.collections.sessions).enqueue(signal, async (full) => {
 		const latest = services.collections.sessions.get(session.id)
 		if (hasInterrupt(latest) && status === 'resuming') {
 			await release(false)
@@ -82,6 +83,7 @@ export async function claimSessionRun(input: {
 			latest.num_events !== session.num_events
 		)
 			return
+		if (full) return capacityFull
 		const storage = storageRoot ? storageAdmission(storageRoot) : undefined
 		const capacity = await sessionCapacity(storage)
 		const peers =
@@ -146,10 +148,8 @@ export async function claimSessionRun(input: {
 			logger.info({ sessionId: session.id, taskId: session.task_id, reason }, 'Session run waiting for admission')
 			lastWait = reason
 		}
-		await setTimeout(5_000, undefined, { signal }).catch((error) => {
-			if (!signal.aborted) throw error
-		})
-	}
+		return result.runClaim === 'worker-limit' ? capacityFull : retryAdmission
+	})
 }
 
 /** Call only after the interrupt subscription exists. Never rely on the lagging collection for authorization. */
