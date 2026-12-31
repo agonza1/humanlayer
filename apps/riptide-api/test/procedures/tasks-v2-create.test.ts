@@ -228,6 +228,11 @@ describe('tasks v2 create', () => {
 		})
 		expect(await run()).toBeUndefined()
 		expect(await db.select().from(sessions).where(eq(sessions.task_id, next))).toEqual([])
+		await db.update(tasks).set({ archived: true }).where(eq(tasks.id, id))
+		await db.update(sessions).set({ status: 'running' }).where(eq(sessions.task_id, id))
+		expect(await run()).toBeUndefined()
+		await db.update(sessions).set({ status: 'ready_for_launch' }).where(eq(sessions.task_id, id))
+		expect(await run()).toMatchObject({ result: 'created', taskId: next })
 	})
 
 	async function setupCollaborator(actor: Awaited<ReturnType<typeof setupActor>>) {
