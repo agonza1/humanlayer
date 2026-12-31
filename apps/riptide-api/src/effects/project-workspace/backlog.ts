@@ -7,7 +7,7 @@ import { sessions } from '@humanlayer/db/tables/sessions'
 import { tasks } from '@humanlayer/db/tables/tasks'
 import { CreateTaskV2InputSchema } from '@humanlayer/riptide-api-contract/api/tasks/v2/create'
 import { SESSION_RUN_OCCUPIED_STATUSES } from '@humanlayer/riptide-api-contract/daemon/sessions/update'
-import { and, asc, eq, inArray, isNull, notExists, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNull, ne, notExists, or, sql } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { Effect } from 'effect'
 import z from 'zod/v4'
@@ -85,12 +85,15 @@ export const admitBacklog = Effect.fn('project_workspace.admit_backlog')(functio
 			pg.client
 				.select({ id: sessions.id })
 				.from(sessions)
+				.leftJoin(other, eq(other.id, sessions.task_id))
 				.where(
 					and(
 						eq(sessions.organization_id, organizationId),
 						eq(sessions.host_id, hostId),
 						eq(sessions.resource_owner_user_id, userId),
 						eq(sessions.archived, false),
+						// Admission rejects queued launches for archived tasks. Still count live workers and standalone sessions.
+						or(ne(sessions.status, 'ready_for_launch'), isNull(other.id), eq(other.archived, false)),
 						inArray(sessions.status, [
 							...SESSION_RUN_OCCUPIED_STATUSES,
 							'ready_for_launch',
